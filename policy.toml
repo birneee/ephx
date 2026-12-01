@@ -1,0 +1,17 @@
+# ephx's policy: who may change what in a session, see docs/policy.md.
+# ephx writes this default to /etc/ephx.toml on its first run if there is none.
+
+# Interfaces nobody may change, in addition to the default route's and the ssh connection's
+protected_interfaces = []
+
+# Everyone allowed to run ephx
+[groups.ephx]
+sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.core.wmem_max" = [4096, 268435456], "kernel.perf_event_paranoid" = [-1, 2] }
+caps = { perf = ["perfmon"] }
+# interfaces = ["ens1f0"]                                 # for ethtool and ip link set
+# files = ["/sys/class/net/ens1f0/queues/rx-*/rps_cpus"]
+
+# Opt-in groups and users, for example to replace a driver, which effectively gives root
+# [groups.drivers]
+# modules = ["ice", "/home/alice/ice.ko"]
+# reload = ["ice"]

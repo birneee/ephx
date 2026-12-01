@@ -1,0 +1,17 @@
+[package]
+name = "ephx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Runs experiments with temporary, journaled system changes that are rolled back when they end"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/birneee/ephx"
+keywords = ["linux", "rollback", "benchmark", "setuid", "sysctl"]
+categories = ["command-line-utilities", "os::linux-apis"]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }

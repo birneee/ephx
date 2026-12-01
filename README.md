@@ -5,7 +5,7 @@
 <h1 align="center">ephx</h1>
 
 <p align="center">
-  <em>Ephemeral exec: change the system as you like, leaving no side effects.</em>
+  <em>Ephemeral exec: temporarily configure the system, roll back without side effects.</em>
 </p>
 
 <p align="center">

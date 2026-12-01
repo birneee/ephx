@@ -1,6 +1,6 @@
 # ephx: design
 
-*ephx: ephemeral exec. Change the system as you like, leaving no side effects.* (Pronounced "EF-ex"; named in the spirit of `npx`/`uvx`/`pipx`.)
+*ephx: ephemeral exec. Temporarily configure the system, roll back without side effects.* (Pronounced "EF-ex"; named in the spirit of `npx`/`uvx`/`pipx`.)
 
 ## Context
 Several students ssh into the same bench machine. They are in the `ephx` group, not in sudoers.

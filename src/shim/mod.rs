@@ -1,52 +1,25 @@
-//! The shims replacing `sudo`, `sysctl` and the other tools in a session's PATH: each checks a
-//! command against the policy, journals its change and applies it
+//! The shims: `sudo` and the commands with capabilities, which the session's mount namespace
+//! replaces by ephx (see `namespace`), and those the guardian runs for the system calls and
+//! requests of the session's programs, which check them against the policy, journal and apply
+//! them
 
 mod caps;
-mod ethtool;
-mod ip;
 mod module;
+mod netlink;
 mod sudo;
-mod sysctl;
 mod write;
 
-use std::{
-    fs, io,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::Path,
-    process::Command,
-};
+use std::{io, path::Path};
 
 use crate::{
     config::{self, Config, Rules},
     history::Event,
-    irq,
     journal::{Change, Session},
     key::{self, Host, Key, System},
-    message, protect,
+    message, namespace, protect,
     state::{self, JournalLock, State},
     sys::{self, Caller},
 };
-
-/// The tools every session finds a shim for, one per line, read by the NixOS module too
-const TOOLS: &str = include_str!("tools");
-
-/// Writes the shims of `TOOLS` and of the commands the policy gives capabilities into `dir`,
-/// scripts that run `program`; for hosts whose packaging doesn't generate them
-pub fn write_scripts(config: &Config, dir: &Path, program: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let commands = config.caps_commands();
-    for name in TOOLS.lines().chain(commands.iter().map(String::as_str)) {
-        let script = format!(
-            "#!/bin/sh\nexec {} --shim {} -- \"$@\"\n",
-            key::quote(&program.to_string_lossy()),
-            key::quote(name)
-        );
-        let path = dir.join(name);
-        fs::write(&path, script)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
 
 pub enum Error {
     /// The policy forbids the command
@@ -74,23 +47,102 @@ pub struct Shim {
     protected: Vec<String>,
     /// The command line as the script wrote it, for the history
     invoked: String,
-    /// Whether it ran under `sudo`, for messages
-    sudo: bool,
 }
 
-/// Runs the shim for `tool`, returning the exit code
-pub fn main(tool: &str, args: Vec<String>) -> i32 {
+/// The internal shims, which the guardian runs to emulate the system calls of a session's programs
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShimTool {
+    Insmod,
+    Rmmod,
+    /// For a program opening a file below /proc or /sys to write
+    Open,
+    /// For each write to such a file
+    Tee,
+    /// For each request of a session's program the BPF programs reported
+    Netlink,
+}
+
+impl ShimTool {
+    const ALL: [ShimTool; 5] = [
+        ShimTool::Insmod,
+        ShimTool::Rmmod,
+        ShimTool::Open,
+        ShimTool::Tee,
+        ShimTool::Netlink,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ShimTool::Insmod => "insmod",
+            ShimTool::Rmmod => "rmmod",
+            ShimTool::Open => "open",
+            ShimTool::Tee => "tee",
+            ShimTool::Netlink => "netlink",
+        }
+    }
+
+    fn named(name: &str) -> Option<ShimTool> {
+        ShimTool::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+}
+
+/// Runs the internal shim `tool`, which the guardian starts, returning the exit code
+pub fn run_internal(tool: &str, args: Vec<String>) -> i32 {
+    run_logged(tool, &args, |shim| shim.dispatch(tool, &args))
+}
+
+/// Runs the command with capabilities that the session's mount namespace replaced at `exe` by
+/// ephx (see `namespace`), as the caller with the capabilities the policy gives it
+pub fn run_with_caps(exe: &Path, args: Vec<String>) -> i32 {
+    let name = exe
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let name = name.unwrap_or_default();
+    run_logged(&name, &args, |shim| {
+        let configured = shim.rules.capabilities.iter().find(|(command, _)| {
+            namespace::resolve_program(&shim.config, &shim.caller, command).is_ok_and(|p| p == exe)
+        });
+        match configured {
+            Some((command, caps)) => {
+                caps::run(shim, command, caps, &namespace::kept_path(exe), &args)
+            }
+            None => refuse(format!("{} is not configured in ephx", exe.display())),
+        }
+    })
+}
+
+/// `sudo`, which the session's mount namespace replaced by ephx without its setuid bit
+pub fn sudo(args: Vec<String>) -> i32 {
+    match sudo::run(&args) {
+        Ok(code) => code,
+        Err(Error::Refused(reason) | Error::Failed(reason)) => {
+            message!(
+                "ephx: refused `{}`: {reason}",
+                key::quote_all(&[&["sudo".to_owned()], &args[..]].concat())
+            );
+            1
+        }
+    }
+}
+
+/// Runs `run` as the shim invoked as `tool ARGS`, logging its refusal
+fn run_logged(tool: &str, args: &[String], run: impl FnOnce(&Shim) -> Result<i32>) -> i32 {
     let mut invoked = vec![tool.to_owned()];
     invoked.extend(args.iter().cloned());
-    let invoked = key::quote_all(&invoked);
-    let mut shim = match Shim::new(invoked) {
+    let mut shim = match Shim::new(key::quote_all(&invoked)) {
         Ok(shim) => shim,
         Err(e) => {
             message!("ephx: {tool}: {e}");
             return 1;
         }
     };
-    match shim.dispatch(tool, &args) {
+    // the system call the guardian emulates, which nobody else may put in the history
+    if let Ok(call) = std::env::var("EPHX_INVOKED")
+        && shim.started_by_guardian()
+    {
+        shim.invoked = call;
+    }
+    match run(&shim) {
         Ok(code) => code,
         Err(Error::Refused(reason)) => {
             message!("ephx: refused `{}`: {reason}", shim.invoked);
@@ -127,33 +179,36 @@ impl Shim {
             state,
             protected,
             invoked,
-            sudo: false,
         })
     }
 
-    fn dispatch(&mut self, tool: &str, args: &[String]) -> Result<i32> {
+    /// Runs the internal shim `name`
+    fn dispatch(&self, name: &str, args: &[String]) -> Result<i32> {
+        // they act as root on what they are given, which only the guardian may give
+        if !self.started_by_guardian() {
+            return refuse(format!(
+                "{name} is the guardian's, for the system calls and requests of a session's programs"
+            ));
+        }
+        let Some(tool) = ShimTool::named(name) else {
+            return refuse(format!("{name} is not a shim of ephx"));
+        };
         match tool {
-            "sudo" => sudo::run(self, args),
-            tool => self.run_tool(tool, args),
+            ShimTool::Insmod | ShimTool::Rmmod => module::run(self, name, args),
+            ShimTool::Open => write::open(self, args),
+            ShimTool::Tee => write::tee(self, args),
+            ShimTool::Netlink => netlink::run(self, args),
         }
     }
 
-    /// Runs `command`, given by name or path, as a tool ephx knows, or with capabilities
-    fn run_tool(&mut self, command: &str, args: &[String]) -> Result<i32> {
-        let name = command.rsplit('/').next().unwrap_or(command);
-        match name {
-            "sysctl" => sysctl::run(self, args),
-            "ethtool" => ethtool::run(self, args),
-            "ip" => ip::run(self, args),
-            "modprobe" | "insmod" | "rmmod" => module::run(self, name, args),
-            _ => match self.rules.caps(command) {
-                Some(caps) => caps::run(self, command, caps, args),
-                None if self.sudo => refuse(format!(
-                    "sudo {name} is not supported by ephx, run it without sudo if it needs no privileges"
-                )),
-                None => refuse(format!("{name} is not configured in ephx")),
-            },
-        }
+    /// Whether the session's guardian started this shim, to emulate a system call: it alone
+    /// knows the session's secret
+    fn started_by_guardian(&self) -> bool {
+        let Ok(given) = std::env::var("EPHX_GUARDIAN") else {
+            return false;
+        };
+        self.session()
+            .is_ok_and(|session| !session.secret.is_empty() && session.secret == given)
     }
 
     /// The caller's session, if the caller is in it and it is alive
@@ -161,7 +216,7 @@ impl Shim {
         let not_inside =
             || Error::Failed("not inside an ephx session, start one with `ephx`".into());
         let session = self.state.session()?.ok_or_else(not_inside)?;
-        if session.uid != self.caller.uid || !state::in_cgroup(&session)? {
+        if session.uid != self.caller.uid || !state::process_in_cgroup("self", &session.cgroup)? {
             return Err(not_inside());
         }
         if !self.state.guardian_alive()? {
@@ -172,13 +227,18 @@ impl Shim {
 
     /// Logs an event of the caller's session, within its limit of events
     fn log(&self, event: Event) -> Result<()> {
-        // first, so that no caller outside the session ever holds the journal's lock
-        self.session()?;
-        let lock = self.state.lock_journal()?;
-        let mut session = self.session()?;
+        let (lock, mut session) = self.lock_session()?;
         self.log_counted(&lock, &mut session, event)?;
         session.store(&self.state.dir)?;
         Ok(())
+    }
+
+    /// The journal's lock, and the caller's session read under it
+    fn lock_session(&self) -> Result<(JournalLock, Session)> {
+        // first, so that no caller outside the session ever holds the journal's lock
+        self.session()?;
+        let lock = self.state.lock_journal()?;
+        Ok((lock, self.session()?))
     }
 
     fn log_counted(
@@ -198,17 +258,18 @@ impl Shim {
     /// and whatever changed is journaled with the values read back, so that the rollback
     /// compares canonical values and restores side effects too.
     fn apply(&self, requested: Vec<(Key, String)>, observed: Vec<Key>) -> Result<()> {
-        self.session()?;
-        let lock = self.state.lock_journal()?;
-        let mut session = self.session()?;
-        let mut host = Host::new(&self.config);
+        let (lock, mut session) = self.lock_session()?;
+        let mut host = self.host();
         let mut keys = observed;
         for (key, _) in &requested {
             if !keys.contains(key) {
                 keys.push(key.clone());
             }
         }
-        let before = read_all(&mut host, &keys)
+        let before = keys
+            .iter()
+            .map(|key| host.read(key))
+            .collect::<io::Result<Vec<_>>>()
             .map_err(|e| Error::Refused(format!("{e}, so the change could not be rolled back")))?;
         let old = |key: &Key| before[keys.iter().position(|k| k == key).unwrap()].clone();
         // all requested values are written in order, a key may be set more than once
@@ -223,7 +284,7 @@ impl Shim {
         if writes.iter().all(|change| change.old == change.new) {
             return Ok(());
         }
-        let asked = |change: &Change| writes.iter().any(|write| write.key == change.key);
+        let asked = |key: &Key| writes.iter().any(|write| &write.key == key);
         // journaled before they are applied, with all they may change along: if the shim
         // dies from here on, as by Ctrl-C, the rollback restores them whatever they hold
         let pending = keys.iter().map(|key| Change {
@@ -238,7 +299,10 @@ impl Shim {
             .iter()
             .find_map(|change| Some((change, host.write(&change.key, &change.new).err()?)));
         // if the values can't be read back, the pending journal stays
-        let after = read_back(&mut host, &keys)?;
+        let after = keys
+            .iter()
+            .map(|key| read_or_gone(&mut host, key))
+            .collect::<io::Result<Vec<_>>>()?;
         session.changes.truncate(base);
         let changed = keys
             .iter()
@@ -249,10 +313,7 @@ impl Shim {
                 old: old.clone(),
                 new,
             });
-        for change in side_effects_first(changed, asked) {
-            self.log_change(&lock, &mut session, &change, !asked(&change), None)?;
-            session.changes.push(change);
-        }
+        self.journal_changes(&lock, &mut session, changed, asked)?;
         if let Some((change, e)) = &failed {
             self.log_change(&lock, &mut session, change, false, Some(e.to_string()))?;
         }
@@ -261,6 +322,67 @@ impl Shim {
             Some((change, e)) => Err(Error::Failed(format!("{}: {e}", change.applied()))),
             None => Ok(()),
         }
+    }
+
+    fn host(&self) -> Host<'_> {
+        Host::new(&self.config)
+    }
+
+    /// Journals what a request of a session's program changed of `keys`: each that holds
+    /// something else than what the journal last has of it, with the value read back, those
+    /// not `asked` for as side effects. A key the session didn't journal when it started has
+    /// no value to restore, and is left alone. Returns how many changed.
+    fn journal_read_back(
+        &self,
+        host: &mut Host,
+        keys: Vec<Key>,
+        asked: &dyn Fn(&Key) -> bool,
+    ) -> Result<usize> {
+        let (lock, mut session) = self.lock_session()?;
+        let changed: Vec<Change> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let last = session
+                    .changes
+                    .iter()
+                    .rev()
+                    .find(|change| change.key == key)?;
+                // a pending change holds what it had when journaled
+                let previous = match last.new == key::PENDING {
+                    true => last.old.clone(),
+                    false => last.new.clone(),
+                };
+                // gone with a module the session replaced, whose rollback restores it
+                if previous == key::GONE {
+                    return None;
+                }
+                let current = read_or_gone(host, &key).ok()?;
+                (current != previous).then_some(Change {
+                    key,
+                    old: previous,
+                    new: current,
+                })
+            })
+            .collect();
+        let count = changed.len();
+        self.journal_changes(&lock, &mut session, changed.into_iter(), asked)?;
+        session.store(&self.state.dir)?;
+        Ok(count)
+    }
+
+    /// Logs and journals `changes`, those not `asked` for as side effects, first
+    fn journal_changes(
+        &self,
+        lock: &JournalLock,
+        session: &mut Session,
+        changes: impl Iterator<Item = Change>,
+        asked: impl Fn(&Key) -> bool,
+    ) -> io::Result<()> {
+        for change in side_effects_first(changes, &asked) {
+            self.log_change(lock, session, &change, !asked(&change.key), None)?;
+            session.changes.push(change);
+        }
+        Ok(())
     }
 
     fn log_change(
@@ -281,50 +403,6 @@ impl Shim {
         self.log_counted(lock, session, event)
     }
 
-    /// Checks and applies a value written to a sysctl or to a file below /sys or /proc
-    fn write(&self, key: Key, value: &str) -> Result<()> {
-        let value = key::normalize(value);
-        match &key {
-            Key::Sysctl { name } => self.check_sysctl(name, &value)?,
-            Key::File { path } => self.check_file(path)?,
-            _ => unreachable!("only sysctls and files are written"),
-        }
-        let (key, value) = irq::stable(key, value);
-        let observed = autoloaded_module(&key, &value).into_iter().collect();
-        self.apply(vec![(key, value)], observed)
-    }
-
-    fn check_sysctl(&self, name: &str, value: &str) -> Result<()> {
-        check_sysctl_name(name)?;
-        check_restorable(&key::sysctl_path(name))?;
-        let parts: Vec<_> = name.split('.').collect();
-        if let ["net", "ipv4" | "ipv6", "conf" | "neigh", interface, ..] = parts[..] {
-            self.check_unprotected(&interface.replace('/', "."))?;
-        }
-        self.rules.allows_sysctl(name, value).or_else(refuse)
-    }
-
-    fn check_file(&self, path: &str) -> Result<()> {
-        check_restorable(path)?;
-        let parts: Vec<_> = path.split('/').collect();
-        for pair in parts.windows(2) {
-            if pair[0] == "net" {
-                self.check_unprotected(pair[1])?;
-            }
-        }
-        self.rules.allows_file(path).or_else(refuse)?;
-        // the file an allowed path leads to through the symlinks of /sys and /proc, resolved
-        // as the caller, so that the answer shows nothing only root may see
-        let resolved = sys::as_caller(|| fs::canonicalize(path))?;
-        let resolved = resolved.to_string_lossy();
-        if !resolved.starts_with("/sys/") && !resolved.starts_with("/proc/") {
-            return refuse(format!(
-                "{path} leads to {resolved}, outside /sys and /proc"
-            ));
-        }
-        check_restorable(&resolved)
-    }
-
     fn check_unprotected(&self, interface: &str) -> Result<()> {
         match self.protected.iter().any(|p| p == interface) {
             true => refuse(format!(
@@ -333,196 +411,22 @@ impl Shim {
             false => Ok(()),
         }
     }
-
-    /// Runs a real tool for a read-only command as the caller, also under sudo: it shows what
-    /// the caller could see without ephx, whatever options the tool reads
-    fn passthrough(&self, tool: &str, args: &[String]) -> Result<i32> {
-        let mut command = Command::new(self.config.tool(tool));
-        command.args(args);
-        self.caller.drop_privileges()?;
-        Err(command.exec().into())
-    }
-}
-
-/// Files that trigger an action instead of holding state, so writes to them can't be rolled back
-const ACTIONS: [&str; 5] = [
-    "/proc/sys/vm/drop_caches",
-    "/proc/sys/vm/compact_memory",
-    "/proc/sys/net/ipv4/route/flush",
-    "/proc/sys/net/ipv6/route/flush",
-    "/proc/sysrq-trigger",
-];
-
-/// Files whose write changes more than the file, which ephx can't journal and restore
-const SIDE_EFFECTS: [(&str, &str); 10] = [
-    (
-        "/proc/sys/net/ipv4/ip_forward",
-        "sets the forwarding of every interface",
-    ),
-    (
-        "/proc/sys/net/ipv4/conf/all/forwarding",
-        "sets the forwarding of every interface",
-    ),
-    (
-        "/proc/sys/net/ipv6/conf/all/forwarding",
-        "sets the forwarding of every interface and drops routes learned from routers",
-    ),
-    (
-        "/proc/sys/net/ipv6/conf/*/disable_ipv6",
-        "drops the interface's IPv6 addresses and routes",
-    ),
-    (
-        "/proc/sys/net/ipv6/conf/*/addr_gen_mode",
-        "regenerates the interface's IPv6 addresses",
-    ),
-    (
-        "/sys/devices/system/cpu/cpu*/online",
-        "moves interrupts and cpusets off the cpu, and onlining doesn't move them back",
-    ),
-    (
-        "/sys/devices/system/cpu/smt/control",
-        "takes cpus offline, see cpu*/online",
-    ),
-    (
-        "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor",
-        "resets the governor's tunables",
-    ),
-    (
-        "/sys/devices/system/cpu/cpufreq/policy*/scaling_governor",
-        "resets the governor's tunables",
-    ),
-    (
-        "/sys/devices/system/cpu/intel_pstate/status",
-        "switches the cpufreq driver, resetting its settings",
-    ),
-];
-
-/// Refuses a value passed to a real tool as root that isn't plain words of letters, digits
-/// and `._:`, so that it can't be read as an option or anything but a value
-fn check_plain(what: &str, value: &str) -> Result<()> {
-    let plain = |word: &str| {
-        word.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:".contains(c))
-    };
-    match !value.is_empty() && value.split(' ').all(plain) {
-        true => Ok(()),
-        false => refuse(format!("{what} {value} is not a plain value")),
-    }
-}
-
-/// Refuses a sysctl whose path leaves /proc/sys: its name has an empty, `.` or `..`
-/// component, like `net.ipv4.conf.//.ip_forward`
-fn check_sysctl_name(name: &str) -> Result<()> {
-    let path = key::sysctl_path(name);
-    let below = path.strip_prefix("/proc/sys/").unwrap_or_default();
-    match below.split('/').any(|part| ["", ".", ".."].contains(&part)) {
-        true => refuse(format!("{name} is not the name of a sysctl")),
-        false => Ok(()),
-    }
-}
-
-/// Refuses writes to actions and to files with side effects
-fn check_restorable(path: &str) -> Result<()> {
-    if ACTIONS.contains(&path) {
-        return refuse(format!(
-            "{path} is an action, there is nothing to roll back"
-        ));
-    }
-    match SIDE_EFFECTS
-        .iter()
-        .find(|(pattern, _)| config::matches(pattern, path, '/'))
-    {
-        Some((_, effect)) => refuse(format!(
-            "writing {path} {effect}, which ephx couldn't roll back"
-        )),
-        None => Ok(()),
-    }
-}
-
-/// The module the kernel loads for a sysctl's value, like `tcp_bbr` for
-/// `net.ipv4.tcp_congestion_control = bbr`, which the rollback unloads again
-fn autoloaded_module(key: &Key, value: &str) -> Option<Key> {
-    let prefix = match key {
-        Key::Sysctl { name } if name == "net.ipv4.tcp_congestion_control" => "tcp_",
-        Key::Sysctl { name } if name == "net.core.default_qdisc" => "sch_",
-        _ => return None,
-    };
-    let plain = value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let name = format!("{prefix}{value}");
-    plain.then(|| Key::Module {
-        load: vec!["modprobe".into(), name.clone()],
-        name,
-    })
 }
 
 /// `changes` with those not `asked` for first, so that the rollback, going backwards,
 /// restores what was asked for before its side effects
 fn side_effects_first(
     changes: impl Iterator<Item = Change>,
-    asked: impl Fn(&Change) -> bool,
+    asked: impl Fn(&Key) -> bool,
 ) -> Vec<Change> {
-    let (asked, side_effects): (Vec<_>, Vec<_>) = changes.partition(asked);
+    let (asked, side_effects): (Vec<_>, Vec<_>) = changes.partition(|change| asked(&change.key));
     side_effects.into_iter().chain(asked).collect()
 }
 
-/// The values of `keys` after a change, `GONE` for those that disappeared with it
-fn read_back(host: &mut Host, keys: &[Key]) -> io::Result<Vec<String>> {
-    keys.iter()
-        .map(|key| match host.read(key) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(key::GONE.to_owned()),
-            read => read,
-        })
-        .collect()
-}
-
-fn read_all(host: &mut Host, keys: &[Key]) -> io::Result<Vec<String>> {
-    keys.iter().map(|key| host.read(key)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_only_plain_values() {
-        for value in ["4096", "on", "rs baser", "0x1f", "1.5"] {
-            assert!(check_plain("value", value).is_ok(), "{value}");
-        }
-        for value in [
-            "",
-            "-x",
-            "on -x",
-            "a  b",
-            "file=/etc/shadow",
-            "$(id)",
-            "a\nb",
-        ] {
-            assert!(check_plain("value", value).is_err(), "{value:?}");
-        }
-    }
-
-    #[test]
-    fn refuses_sysctls_leaving_proc_sys() {
-        for name in [
-            "net.core.rmem_max",
-            "net/ipv4/conf/eth0.5/mtu",
-            "kernel.pid_max",
-        ] {
-            assert!(check_sysctl_name(&key::sysctl_name(name)).is_ok(), "{name}");
-        }
-        for name in [
-            "net/../../etc/shadow",
-            "net..core",
-            "net.ipv4.conf.//.ip_forward",
-            "/etc/passwd/..",
-            ".",
-        ] {
-            assert!(
-                check_sysctl_name(&key::sysctl_name(name)).is_err(),
-                "{name}"
-            );
-        }
+/// The value of `key`, `GONE` if it disappeared with a change
+fn read_or_gone(host: &mut Host, key: &Key) -> io::Result<String> {
+    match host.read(key) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(key::GONE.to_owned()),
+        read => read,
     }
 }

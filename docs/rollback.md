@@ -28,7 +28,7 @@ next `ephx` call stops what is left of the session, rolls it back, and records i
 - **Protected interfaces** can't be changed: ethtool, `ip link set`, their `net.ipv{4,6}.{conf,neigh}.<if>`
   sysctls, files below `…/net/<if>/`, and unloading their driver are all refused. They are
   the interfaces of the default routes, those carrying ssh connections, and
-  `protected_interfaces` from the config.
+  `protected_netdevs` from the config.
 - **Side effects ephx can't restore** are refused, whatever the policy allows:
   - sysctls and files that change more than themselves: `net.ipv4.ip_forward`, the `all`
     forwarding sysctls, `disable_ipv6`, `addr_gen_mode`, cpu `online`, `smt/control`,
@@ -38,18 +38,19 @@ next `ephx` call stops what is left of the session, rolls it back, and records i
     a lower MTU on a link whose routes have their own MTU
   - `ethtool -L` on a NIC with a configured RSS table or ntuple rules
   - `modprobe -r` and `rmmod` of a module loaded before the session: loading it again
-    would lose the configuration of its devices. The policy's `reload` lifts this for
+    would lose the configuration of its devices. The policy's `modules.unload` lifts this for
     modules whose devices the host configures itself, see "Replacing a loaded module".
 - **Modules the kernel loads for a sysctl**, like `tcp_bbr` for
   `net.ipv4.tcp_congestion_control = bbr` or `sch_fq` for `net.core.default_qdisc`, are
   journaled and unloaded again.
-- Sysctls, files, NICs, modules and capabilities must be allowed by the policy. Sysctl
-  values must be within the configured range or list.
+- Sysctls, files, network devices, modules and capabilities must be allowed by the policy.
+  Values must be within the configured range or list.
 
 ## Replacing a loaded module
 
 A session can swap a driver for a build of its own, `sudo rmmod ice && sudo insmod ./ice.ko`,
-if the policy lists the module in `reload`. Unloading it then journals what loading it again
+if the policy lists the module in `modules.unload` and allows the build, by `modules.any` or
+a file only root can replace in `modules.load`. Unloading it then journals what loading it again
 doesn't bring back, and the rollback, after unloading the session's build and loading the
 module again:
 
@@ -77,8 +78,6 @@ also refused if a module using it drives a protected interface.
 - **A replaced module** doesn't get back anything neither ephx nor the host's network
   configuration sets again. Of its coalescing settings, those of a direction the driver
   adapts by itself are not restored, only that it adapts.
-- **A BPF token for XDP** lets its process attach programs to any interface, the protected
-  ones included, until the session ends.
 
 ## History
 
@@ -89,13 +88,13 @@ records what the script invoked, what ephx applied, and the command that undoes 
 
 ```
 2026-11-24 14:02  alice  41s  ok  ./bench.sh  [3f9a1c2e]
-    change    sudo sysctl -w net.core.rmem_max=67108864
+    change    sysctl -w net.core.rmem_max=67108864
               applied:  sysctl -w net.core.rmem_max=67108864
               rollback: sysctl -w net.core.rmem_max=4194304
-    change    sudo sh -c 'echo 8388608 > /proc/sys/net/core/rmem_max'
+    change    write(/proc/sys/net/core/rmem_max, 8388608)
               applied:  sysctl -w net.core.rmem_max=8388608
               rollback: sysctl -w net.core.rmem_max=67108864
-    exec      sudo perf stat -a -e cpu-clock true (with perfmon), exit 0
+    exec      perf stat -a -e cpu-clock true (with perfmon), exit 0
     stop      1 left: 849 sleep
     rollback  sysctl -w net.core.rmem_max=67108864: ok
     rollback  sysctl -w net.core.rmem_max=4194304: ok

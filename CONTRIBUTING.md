@@ -35,7 +35,7 @@ is no, ephx refuses it.
      and the interrupts' affinities (by name, `Key::IrqAffinity`) are observed, and `-L`
      is refused where RSS tables or ntuple rules exist
    - reloading a module loses its devices' configuration, so only modules the session
-     loaded may be unloaded, or those of the policy's `reload`, whose interfaces' settings
+     loaded may be unloaded, or those of the policy's `modules.unload`, whose interfaces' settings
      are journaled (`module::lost_with`) and whose addresses, routes and stacked devices the
      host must bring back, which the rollback waits for and checks (`Key::Network`)
 
@@ -50,9 +50,8 @@ is no, ephx refuses it.
 
 The same holds for options of tools that are already supported. An option ephx doesn't
 understand is refused, never passed through to a tool running as root. Only queries on a
-fixed list go to the real tool, and they run as the user. A value passed to a tool as root
-is checked to be plain (`shim::check_plain`), and paths the user names are opened or
-resolved with the user's permissions (`sys::as_caller`).
+fixed list go to the real tool, and they run as the user. Paths the user names are opened
+or resolved with the user's permissions (`sys::with_real_ids`).
 
 A setuid program also inherits signal dispositions, limits, umask and its OOM score from
 its caller: the guardian and the shims replace them with init's (`sys::reset_inherited`),
@@ -64,17 +63,18 @@ controls.
 Every attack that was found is a subtest of the VM test, "attacks by a member of the group"
 and "a member keeps no machine locked"; add yours there.
 
-Capabilities (`caps`) are the same: a capability belongs to a process and ends with it, so
+Capabilities (`capabilities`) are the same: a capability belongs to a process and ends with it, so
 the question is only what the process can change with it. ephx grants only capabilities
 whose effects end with the process (`config::PROCESS_CAPS`: `perfmon`, `net_raw`), and
 refuses a policy granting any other. `net_admin`, `sys_admin` or `bpf` would let a process
 change the system without asking ephx, `sys_nice` would let it change other processes, and
 `ipc_lock` would let it lock SysV shared memory that outlives it. What they would be needed
-for goes through a shim (like `ip link set`), a process-scoped setting (like `memlock`,
+for goes through the policy another way: `ip link set` through the BPF programs that confine
+the session's own `CAP_NET_ADMIN`, a process-scoped setting (like `rlimits.memlock`,
 which raises `RLIMIT_MEMLOCK` instead of granting `ipc_lock`), or the session's socket
 (`src/grants.rs`): instead of `bpf` and `net_admin` it hands out a BPF token restricted to
 `config::TOKEN_CMDS`, whose programs, maps and links end with the descriptors holding them,
-and an AF_XDP socket for processes that can't get `net_raw` from a shim, like those in a user
+and an AF_XDP socket for processes that can't get `net_raw` as a command with capabilities, like those in a user
 namespace. Whoever asks there is moved into the session's
 cgroup first, so it is stopped before the rollback like every other process.
 
@@ -113,12 +113,12 @@ The rollback (`journal::rollback`) then reads each other key in reverse order an
    and shown by `Key::command`. The
    command is the shell command that sets it, as shown in the history. `read` must return
    the canonical form that `write` accepts and that comparisons work on.
-2. **A new tool** gets a shim in `src/shim/`. It parses the tool's arguments strictly, maps
-   them to keys, refuses everything else, and passes only listed queries through. Register
-   it in `Shim::run_tool` and add its name to `src/shim/tools`, the list of shims the NixOS
-   module reads too.
-3. **The policy** gets an allowlist entry in `config::Rules` if the setting needs one.
-   Nothing is allowed by default.
+2. **A new tool** gets no PATH shim: ephx sees what it changes by the system calls it
+   makes (see "Adding a system call") or, for interfaces, the BPF programs (see "Adding an
+   interface setting"). Only `sudo` and the commands with capabilities are replaced, in
+   the session's mount namespace (`src/namespace.rs`).
+3. **The policy** gets an allowlist entry in `config::Rules` if the setting needs one,
+   named as Linux names what it allows, not after a tool. Nothing is allowed by default.
 4. **Safety rules** (`Shim::check_*`) apply where a change could lock users out: protected
    interfaces.
 5. **Tests:**
@@ -127,15 +127,52 @@ The rollback (`journal::rollback`) then reads each other key in reverse order an
    - a subtest in `test.nix` that changes it inside a session and checks it is restored,
      including after a `kill -9` of the guardian, if the VM can exercise it
 
+## Adding an interface setting
+
+Interfaces are changed by the real tools and programs, which the BPF programs confine
+(`bpf/session.bpf.c`):
+
+1. Name it in the policy's `config::Netdev`, as the kernel names it, and give it a flag or a
+   range in `struct device`, filled in by `lsm::Allowed::of`.
+2. Allow the request's attributes in `link_allowed` or `ethtool_allowed`, only for settings
+   ephx reads back and restores, and
+   only as far as the device's `struct device` allows.
+3. Journal the setting with the interface's others in `shim::device_keys`, which the
+   session journals as pending at its start and the `netlink` shim reads back after each
+   request.
+4. Decode it in `lsm::request`, for the history and to tell it from the settings changed
+   along, with a unit test.
+5. Add the request to the subtest "the session's CAP_NET_ADMIN does nothing but the allowed
+   netlink requests" if it is refused, or check its rollback in a subtest if it is allowed.
+
+## Adding a system call
+
+Programs that make a system call themselves get it emulated by a shim (`src/syscalls/`):
+
+1. Hand it over in `filter::program`, as narrowly as the registers allow, and extend the
+   filter's unit test.
+2. In `Emulator::decide`, copy the arguments out of the caller's memory and decide on the
+   copy. Never continue to the kernel because of argument contents for anything the policy
+   decides: another thread can change them after the check. Continuing for queries the
+   kernel allows the caller itself is fine.
+3. Emulate it by mapping it to the arguments of an existing shim, never by changing the
+   system in the guardian: the shim checks the policy and journals as for the command. The
+   guardian never waits, for a shim or for its own FUSE filesystem.
+4. Add a case to the subtest "programs that make the syscalls themselves get what the
+   commands get", with the call in `tests/syscalls.c` next to the bash command: both must
+   leave the same rollback in the history.
+
 ## Development
 
-With Rust 1.88 or newer, or in `nix develop`:
+With Rust 1.88 or newer and clang, for the BPF programs in `bpf/`, or in `nix develop`:
 
 ```sh
 cargo test
 cargo clippy --all-targets
 cargo fmt
 nix build .#checks.x86_64-linux.vm -L
+# the VM test also on Linux 6.6 LTS, without BPF tokens, and the newest kernel
+nix flake check -L
 ```
 
 The code keeps to small functions with descriptive names, comments only where the code

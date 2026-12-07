@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::key::Key;
+use crate::key::{Key, sorted_unique};
 
 const IRQS: &str = "/sys/kernel/irq";
 /// The vectors a PCI device can have, numbered in the low bits of a hwirq; see
@@ -40,7 +40,7 @@ pub fn affinity_path(name: &str) -> io::Result<String> {
     let names = names();
     let mut irqs = names.iter().filter(|(_, other)| *other == name);
     match (irqs.next(), irqs.next()) {
-        (Some((irq, _)), None) => Ok(format!("/proc/irq/{irq}/smp_affinity_list")),
+        (Some((irq, _)), None) => Ok(affinity_list_path(irq)),
         (None, _) => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no interrupt is named {name}"),
@@ -89,7 +89,11 @@ pub fn vector_affinity_path(dev: &str, vector: u64) -> io::Result<String> {
             let error = format!("{dev} has no vector {vector}");
             io::Error::new(io::ErrorKind::NotFound, error)
         })?;
-    Ok(format!("/proc/irq/{irq}/smp_affinity_list"))
+    Ok(affinity_list_path(&irq))
+}
+
+fn affinity_list_path(irq: &str) -> String {
+    format!("/proc/irq/{irq}/smp_affinity_list")
 }
 
 /// The affinity of MSI vector `vector` of `dev`, or the one its interrupt gets once a driver
@@ -126,9 +130,7 @@ pub fn affinity_keys(dev: &str) -> Vec<Key> {
     // a legacy interrupt keeps its number, and affinity, when its driver is loaded again
     let legacy = fs::read_to_string(device.join("irq")).map(|irq| irq.trim().to_owned());
     keys.extend(legacy.ok().and_then(|irq| named_key(&names, &irq)));
-    keys.sort_by_key(|key| format!("{key:?}"));
-    keys.dedup();
-    keys
+    sorted_unique(keys)
 }
 
 /// The affinities of the named interrupts of the devices `module` drives: of the device
@@ -141,7 +143,7 @@ pub fn module_affinity_keys(module: &str) -> Vec<Key> {
         .flatten()
         .flatten()
         .flat_map(|driver| fs::read_dir(driver.path()).into_iter().flatten().flatten());
-    let mut keys: Vec<Key> = bound
+    let keys = bound
         .filter_map(|entry| fs::canonicalize(entry.path()).ok())
         .filter(|device| device.starts_with("/sys/devices"))
         .flat_map(|device| match msi_irqs(&device) {
@@ -150,9 +152,7 @@ pub fn module_affinity_keys(module: &str) -> Vec<Key> {
         })
         .filter_map(|irq| named_key(&names, &irq))
         .collect();
-    keys.sort_by_key(|key| format!("{key:?}"));
-    keys.dedup();
-    keys
+    sorted_unique(keys)
 }
 
 /// The interface whose MSI interrupt `irq` is
@@ -181,7 +181,7 @@ pub fn is_affinity(key: &Key) -> bool {
 
 /// A write to `/proc/irq/N/smp_affinity` or `smp_affinity_list` as a write to the affinity of
 /// the interrupt by its name or vector, which outlive its number; other writes as they are
-pub fn stable(key: Key, value: String) -> (Key, String) {
+pub fn stable_key(key: Key, value: String) -> (Key, String) {
     let Key::File { path } = &key else {
         return (key, value);
     };
@@ -197,10 +197,8 @@ pub fn stable(key: Key, value: String) -> (Key, String) {
     let Some(list) = list else {
         return (key, value);
     };
-    let names = names();
-    if let Some(name) = names.get(irq).filter(|name| is_unique(&names, name)) {
-        let name = name.clone();
-        return (Key::IrqAffinity { name }, list);
+    if let Some(named) = named_key(&names(), irq) {
+        return (named, list);
     }
     match (interface_of(irq), vector(irq)) {
         (Some(dev), Some(vector)) => (Key::VectorAffinity { dev, vector }, list),
@@ -260,10 +258,10 @@ mod tests {
         let rps = Key::File {
             path: "/sys/class/net/lo/queues/rx-0/rps_cpus".into(),
         };
-        assert_eq!(stable(rps.clone(), "f".into()), (rps, "f".into()));
+        assert_eq!(stable_key(rps.clone(), "f".into()), (rps, "f".into()));
         let hint = Key::File {
             path: "/proc/irq/1/affinity_hint".into(),
         };
-        assert_eq!(stable(hint.clone(), "f".into()), (hint, "f".into()));
+        assert_eq!(stable_key(hint.clone(), "f".into()), (hint, "f".into()));
     }
 }

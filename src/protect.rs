@@ -9,7 +9,7 @@ const SSH_PORT: u16 = 22;
 
 /// The configured interfaces, those of default routes, and those of ssh connections
 pub fn interfaces(config: &Config) -> Vec<String> {
-    let mut interfaces = config.protected_interfaces.clone();
+    let mut interfaces = config.protected_netdevs.clone();
     let ipv4 = fs::read_to_string("/proc/net/route").unwrap_or_default();
     let ipv6 = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     interfaces.extend(default_routes(&ipv4, &ipv6));

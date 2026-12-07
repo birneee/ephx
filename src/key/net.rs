@@ -26,15 +26,21 @@ fn has_carrier(dev: &str) -> bool {
     fs::read_to_string(carrier).is_ok_and(|carrier| carrier.trim() == "1")
 }
 
-/// The interfaces that have a carrier
-pub fn interfaces_with_carrier() -> Vec<String> {
+/// The names of all network devices, sorted
+pub fn interface_names() -> Vec<String> {
     let mut devs: Vec<String> = fs::read_dir("/sys/class/net")
         .into_iter()
         .flatten()
         .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
-        .filter(|dev| has_carrier(dev))
         .collect();
     devs.sort();
+    devs
+}
+
+/// The interfaces that have a carrier
+pub fn interfaces_with_carrier() -> Vec<String> {
+    let mut devs = interface_names();
+    devs.retain(|dev| has_carrier(dev));
     devs
 }
 
@@ -67,6 +73,15 @@ pub fn await_carriers(devs: &[&String]) -> io::Result<()> {
 pub fn driver_module(dev: &str) -> Option<String> {
     let link = fs::read_link(format!("/sys/class/net/{dev}/device/driver/module")).ok()?;
     Some(link.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The drivers whose FEC encoding ephx can read back, and so restore: others show only the
+/// encodings they support, so a change would go unnoticed
+const FEC_DRIVERS: [&str; 1] = ["ice"];
+
+/// Whether ephx can read back the FEC encoding of `dev`, and so restore it
+pub fn fec_readable(dev: &str) -> bool {
+    driver_module(dev).is_some_and(|driver| FEC_DRIVERS.contains(&driver.as_str()))
 }
 
 pub(super) fn interface_exists(dev: &str) -> bool {
@@ -161,7 +176,7 @@ pub fn has_attached_qdisc(output: &str) -> bool {
     })
 }
 
-/// The value of an `ip link set` setting in the output of `ip -j link show dev X`
+/// The value of a link setting, one of `LINK_SETTINGS`, in the output of `ip -j link show dev X`
 pub fn parse_link(output: &str, setting: &str) -> Option<String> {
     let links: serde_json::Value = serde_json::from_str(output).ok()?;
     let link = links.get(0)?;
@@ -173,10 +188,10 @@ pub fn parse_link(output: &str, setting: &str) -> Option<String> {
     };
     match setting {
         "mtu" => Some(link["mtu"].as_u64()?.to_string()),
-        "txqueuelen" => Some(link["txqlen"].as_u64()?.to_string()),
-        "state" => flag("UP").map(|up| if up == "on" { "up" } else { "down" }.to_owned()),
+        "txqlen" => Some(link["txqlen"].as_u64()?.to_string()),
+        "up" => flag("UP"),
         "promisc" => flag("PROMISC"),
-        "allmulticast" => flag("ALLMULTI"),
+        "allmulti" => flag("ALLMULTI"),
         _ => None,
     }
 }
@@ -232,19 +247,27 @@ mod tests {
         let output = r#"[{"ifindex":2,"ifname":"ens1f0","flags":["BROADCAST","MULTICAST","PROMISC","UP"],"mtu":9000,"txqlen":1000}]"#;
         let read = |setting| parse_link(output, setting);
         assert_eq!(read("mtu").as_deref(), Some("9000"));
-        assert_eq!(read("state").as_deref(), Some("up"));
+        assert_eq!(read("up").as_deref(), Some("on"));
         assert_eq!(read("promisc").as_deref(), Some("on"));
-        assert_eq!(read("allmulticast").as_deref(), Some("off"));
-        assert_eq!(read("txqueuelen").as_deref(), Some("1000"));
+        assert_eq!(read("allmulti").as_deref(), Some("off"));
+        assert_eq!(read("txqlen").as_deref(), Some("1000"));
         let mtu = Key::Link {
             dev: "ens1f0".into(),
             setting: "mtu".into(),
         };
         assert_eq!(mtu.command("1500"), "ip link set dev ens1f0 mtu 1500");
-        let state = Key::Link {
+        let up = Key::Link {
             dev: "ens1f0".into(),
-            setting: "state".into(),
+            setting: "up".into(),
         };
-        assert_eq!(state.command("down"), "ip link set dev ens1f0 down");
+        assert_eq!(up.command("off"), "ip link set dev ens1f0 down");
+        let txqlen = Key::Link {
+            dev: "ens1f0".into(),
+            setting: "txqlen".into(),
+        };
+        assert_eq!(
+            txqlen.command("500"),
+            "ip link set dev ens1f0 txqueuelen 500"
+        );
     }
 }

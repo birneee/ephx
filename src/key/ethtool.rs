@@ -1,38 +1,60 @@
-//! Parsing ethtool's output: the settings a query shows, in the form its option sets them
+//! The kinds of settings ethtool changes, and parsing its output: the settings a query shows,
+//! in the form its option sets them
 
-/// The long names `ethtool -k` shows for the short names `ethtool -K` accepts
-const FEATURE_ALIASES: [(&str, &str); 12] = [
-    ("rx", "rx-checksumming"),
-    ("tx", "tx-checksumming"),
-    ("sg", "scatter-gather"),
-    ("tso", "tcp-segmentation-offload"),
-    ("ufo", "udp-fragmentation-offload"),
-    ("gso", "generic-segmentation-offload"),
-    ("gro", "generic-receive-offload"),
-    ("lro", "large-receive-offload"),
-    ("rxvlan", "rx-vlan-offload"),
-    ("txvlan", "tx-vlan-offload"),
-    ("ntuple", "ntuple-filters"),
-    ("rxhash", "receive-hashing"),
-];
+use serde::{Deserialize, Serialize};
 
-/// The long name `ethtool -k` shows for a feature, which `ethtool -K` accepts too
-pub fn feature_name(setting: &str) -> &str {
-    FEATURE_ALIASES
-        .iter()
-        .find(|(short, _)| *short == setting)
-        .map_or(setting, |(_, long)| long)
+/// The kinds of settings of an interface ethtool changes, named like the kernel's
+/// `ETHTOOL_MSG_*_SET` messages
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Ethtool {
+    Rings,
+    Channels,
+    Coalesce,
+    Pause,
+    Features,
+    Privflags,
+    Fec,
 }
 
-/// The ethtool option of a letter: a capital sets what its small letter shows. `F` and `P`
-/// stand for FEC and private flags, which have long options only.
-pub fn ethtool_option(letter: char) -> String {
-    match letter {
-        'F' => "--set-fec".into(),
-        'f' => "--show-fec".into(),
-        'P' => "--set-priv-flags".into(),
-        'p' => "--show-priv-flags".into(),
-        letter => format!("-{letter}"),
+impl Ethtool {
+    /// Its name in the policy, like `rings`
+    pub fn name(self) -> &'static str {
+        match self {
+            Ethtool::Rings => "rings",
+            Ethtool::Channels => "channels",
+            Ethtool::Coalesce => "coalesce",
+            Ethtool::Pause => "pause",
+            Ethtool::Features => "features",
+            Ethtool::Privflags => "privflags",
+            Ethtool::Fec => "fec",
+        }
+    }
+
+    /// The ethtool option that sets them
+    pub fn option(self) -> &'static str {
+        match self {
+            Ethtool::Rings => "-G",
+            Ethtool::Channels => "-L",
+            Ethtool::Coalesce => "-C",
+            Ethtool::Pause => "-A",
+            Ethtool::Features => "-K",
+            Ethtool::Privflags => "--set-priv-flags",
+            Ethtool::Fec => "--set-fec",
+        }
+    }
+
+    /// The ethtool option that shows them
+    pub fn query(self) -> &'static str {
+        match self {
+            Ethtool::Rings => "-g",
+            Ethtool::Channels => "-l",
+            Ethtool::Coalesce => "-c",
+            Ethtool::Pause => "-a",
+            Ethtool::Features => "-k",
+            Ethtool::Privflags => "--show-priv-flags",
+            Ethtool::Fec => "--show-fec",
+        }
     }
 }
 
@@ -68,12 +90,12 @@ fn fec_encodings(shown: &str) -> String {
     }
 }
 
-/// The settings and values in the output of the query matching the ethtool option of `flag`,
-/// without those it can't change: unavailable ones, fixed features and negotiated results
-pub fn parse_ethtool(flag: char, output: &str) -> Vec<(String, String)> {
-    let lines: Box<dyn Iterator<Item = &str>> = match flag {
+/// The settings and values in the output of the query of `kind`, without those it can't
+/// change: unavailable ones, fixed features and negotiated results
+pub fn parse_ethtool(kind: Ethtool, output: &str) -> Vec<(String, String)> {
+    let lines: Box<dyn Iterator<Item = &str>> = match kind {
         // -g and -l show the maximums first, then the current values
-        'G' | 'L' => Box::new(
+        Ethtool::Rings | Ethtool::Channels => Box::new(
             output
                 .lines()
                 .skip_while(|l| !l.starts_with("Current"))
@@ -89,22 +111,22 @@ pub fn parse_ethtool(flag: char, output: &str) -> Vec<(String, String)> {
         let name = name.trim().to_ascii_lowercase().replace(' ', "-");
         let value = value.trim();
         // -c shows `Adaptive RX: on  TX: on`
-        if flag == 'C' && name == "adaptive-rx" {
+        if kind == Ethtool::Coalesce && name == "adaptive-rx" {
             let (rx, tx) = value.split_once("TX:").unwrap_or((value, ""));
             settings.push(("adaptive-rx".into(), rx.trim().into()));
             settings.push(("adaptive-tx".into(), tx.trim().into()));
             continue;
         }
-        let name = match (flag, name.as_str()) {
+        let name = match (kind, name.as_str()) {
             // --show-fec shows `Configured FEC encodings: Auto RS`, which `encoding` sets
-            ('F', shown) if shown.ends_with("configured-fec-encodings") => {
+            (Ethtool::Fec, shown) if shown.ends_with("configured-fec-encodings") => {
                 settings.push(("encoding".into(), fec_encodings(value)));
                 continue;
             }
-            ('F', _) => continue,
+            (Ethtool::Fec, _) => continue,
             // -a shows `RX negotiated: off`
-            ('A', result) if result.ends_with("negotiated") => continue,
-            ('A', "autonegotiate") => "autoneg".into(),
+            (Ethtool::Pause, result) if result.ends_with("negotiated") => continue,
+            (Ethtool::Pause, "autonegotiate") => "autoneg".into(),
             _ => name,
         };
         // -k shows `on [fixed]` and `off [requested on]`
@@ -120,7 +142,7 @@ pub fn parse_ethtool(flag: char, output: &str) -> Vec<(String, String)> {
 /// The coalescing settings `ethtool -c` shows that stay as they are set: not those of a
 /// direction the driver adapts by itself. The adaptive modes are last, to be restored first.
 pub fn steady_coalescing(output: &str) -> Vec<String> {
-    let settings = parse_ethtool('C', output);
+    let settings = parse_ethtool(Ethtool::Coalesce, output);
     let adapts = |direction: &str| {
         let mode = format!("adaptive-{direction}");
         settings.contains(&(mode, "on".into()))
@@ -188,12 +210,12 @@ mod tests {
     fn parses_ethtool_queries() {
         let rings = "Ring parameters for ens1f0:\nPre-set maximums:\nRX:\t\t8160\nTX:\t\t8160\nCurrent hardware settings:\nRX:\t\t2048\nRX Mini:\tn/a\nTX:\t\t1024\n";
         assert_eq!(
-            parse_ethtool('G', rings),
+            parse_ethtool(Ethtool::Rings, rings),
             settings(&[("rx", "2048"), ("tx", "1024")])
         );
         let coalesce = "Coalesce parameters for ens1f0:\nAdaptive RX: on  TX: off\nrx-usecs: 50\ntx-frames: n/a\n";
         assert_eq!(
-            parse_ethtool('C', coalesce),
+            parse_ethtool(Ethtool::Coalesce, coalesce),
             settings(&[
                 ("adaptive-rx", "on"),
                 ("adaptive-tx", "off"),
@@ -208,14 +230,14 @@ mod tests {
         );
         let pause = "Pause parameters for ens1f0:\nAutonegotiate:\ton\nRX:\t\toff\nTX:\t\ton\nRX negotiated: off\nTX negotiated: off\n";
         assert_eq!(
-            parse_ethtool('A', pause),
+            parse_ethtool(Ethtool::Pause, pause),
             settings(&[("autoneg", "on"), ("rx", "off"), ("tx", "on")])
         );
         let fec = |encodings: &str| {
             let shown = format!(
                 "FEC parameters for ens1f0:\nSupported/Configured FEC encodings: {encodings}\nActive FEC encoding: RS\n"
             );
-            parse_ethtool('F', &shown)
+            parse_ethtool(Ethtool::Fec, &shown)
         };
         assert_eq!(fec("Auto RS BaseR"), settings(&[("encoding", "auto")]));
         assert_eq!(fec("RS BaseR"), settings(&[("encoding", "rs baser")]));
@@ -233,19 +255,18 @@ mod tests {
         assert_eq!(advertised("Not reported"), None);
         let private = "Private flags for ens1f0:\nlink-down-on-close     : off\nfw-lldp-agent          : on\n";
         assert_eq!(
-            parse_ethtool('P', private),
+            parse_ethtool(Ethtool::Privflags, private),
             settings(&[("link-down-on-close", "off"), ("fw-lldp-agent", "on")])
         );
         let features = "Features for ens1f0:\ngeneric-receive-offload: on\nlarge-receive-offload: off [fixed]\ntcp-segmentation-offload: off\n\ttx-tcp-segmentation: off [requested on]\n";
         assert_eq!(
-            parse_ethtool('K', features),
+            parse_ethtool(Ethtool::Features, features),
             settings(&[
                 ("generic-receive-offload", "on"),
                 ("tcp-segmentation-offload", "off"),
                 ("tx-tcp-segmentation", "off")
             ])
         );
-        assert_eq!(feature_name("gro"), "generic-receive-offload");
     }
 
     #[test]

@@ -28,13 +28,13 @@ pub enum Key {
     Sysctl { name: String },
     /// Below /sys or /proc, outside /proc/sys
     File { path: String },
-    /// A setting of the ethtool option `ethtool_option(flag)`, like `G` and `rx`
+    /// A setting of the kind `group` of ethtool settings, like `rx` of `rings`
     Ethtool {
         dev: String,
-        flag: char,
+        group: Ethtool,
         setting: String,
     },
-    /// A setting of `ip link set`, one of `LINK_SETTINGS`
+    /// A setting of a link, one of `LINK_SETTINGS`, named like the kernel's `IFLA_*` and `IFF_*`
     Link { dev: String, setting: String },
     /// Its value is `loaded` or `unloaded`; `load` is the command that loads it
     Module { name: String, load: Vec<String> },
@@ -53,30 +53,6 @@ pub enum Key {
     VectorAffinity { dev: String, vector: u64 },
 }
 
-impl Key {
-    /// The interfaces whose link a change of the key can take down
-    pub fn interfaces(&self) -> &[String] {
-        match self {
-            Key::Ethtool { dev, .. } | Key::Link { dev, .. } | Key::VectorAffinity { dev, .. } => {
-                std::slice::from_ref(dev)
-            }
-            Key::Interfaces { devs } | Key::Network { devs } => devs,
-            Key::Sysctl { .. }
-            | Key::File { .. }
-            | Key::Module { .. }
-            | Key::IrqAffinity { .. } => &[],
-        }
-    }
-
-    /// A module is one setting, however it is loaded
-    pub fn is_same_setting(&self, other: &Key) -> bool {
-        match (self, other) {
-            (Key::Module { name, .. }, Key::Module { name: other, .. }) => name == other,
-            _ => self == other,
-        }
-    }
-}
-
 pub const PRESENT: &str = "present";
 
 /// How long a module may stay in use after its users are gone, like one that udev loaded a
@@ -87,8 +63,8 @@ const INTERFACES_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the host's network configuration may take to bring the `Network` of a driver back
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The settings of `ip link set` ephx changes; `state` is `up` or `down`
-pub const LINK_SETTINGS: [&str; 5] = ["mtu", "state", "txqueuelen", "promisc", "allmulticast"];
+/// The settings of `ip link set` ephx changes; `up` is `on` or `off`
+pub const LINK_SETTINGS: [&str; 5] = ["mtu", "up", "txqlen", "promisc", "allmulti"];
 
 pub const LOADED: &str = "loaded";
 pub const UNLOADED: &str = "unloaded";
@@ -174,17 +150,74 @@ pub fn quote_all<S: AsRef<str>>(words: &[S]) -> String {
         .join(" ")
 }
 
+/// `keys` in a stable order, without repetitions
+pub fn sorted_unique(mut keys: Vec<Key>) -> Vec<Key> {
+    keys.sort_by_key(|key| format!("{key:?}"));
+    keys.dedup();
+    keys
+}
+
+/// The keys of the `settings` of the kind `group` of `dev`
+pub fn ethtool_keys(
+    dev: &str,
+    group: Ethtool,
+    settings: impl IntoIterator<Item = String>,
+) -> Vec<Key> {
+    let key = |setting| Key::Ethtool {
+        dev: dev.into(),
+        group,
+        setting,
+    };
+    settings.into_iter().map(key).collect()
+}
+
 impl Key {
+    /// Module `name`, loaded by modprobe with `parameters`
+    pub fn modprobe(name: &str, parameters: Vec<String>) -> Key {
+        let mut load = vec!["modprobe".to_owned(), name.to_owned()];
+        load.extend(parameters);
+        Key::Module {
+            name: name.into(),
+            load,
+        }
+    }
+
+    /// The interfaces whose link a change of the key can take down
+    pub fn interfaces(&self) -> &[String] {
+        match self {
+            Key::Ethtool { dev, .. } | Key::Link { dev, .. } | Key::VectorAffinity { dev, .. } => {
+                std::slice::from_ref(dev)
+            }
+            Key::Interfaces { devs } | Key::Network { devs } => devs,
+            Key::Sysctl { .. }
+            | Key::File { .. }
+            | Key::Module { .. }
+            | Key::IrqAffinity { .. } => &[],
+        }
+    }
+
+    /// A module is one setting, however it is loaded
+    pub fn is_same_setting(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Module { name, .. }, Key::Module { name: other, .. }) => name == other,
+            _ => self == other,
+        }
+    }
+
     /// The command that sets the key to `value`, as written to the history
     pub fn command(&self, value: &str) -> String {
         match self {
             Key::Sysctl { name } => format!("sysctl -w {}", quote(&format!("{name}={value}"))),
             Key::File { path } => format!("echo {} > {}", quote(value), quote(path)),
-            Key::Ethtool { dev, flag, setting } => {
+            Key::Ethtool {
+                dev,
+                group,
+                setting,
+            } => {
                 let values: Vec<_> = value.split(' ').map(quote).collect();
                 format!(
                     "ethtool {} {} {} {}",
-                    ethtool_option(*flag),
+                    group.option(),
                     quote(dev),
                     quote(setting),
                     values.join(" ")
@@ -224,7 +257,10 @@ impl Key {
 /// The arguments of `ip link set dev X` that set `setting` to `value`
 fn link_args<'a>(setting: &'a str, value: &'a str) -> Vec<&'a str> {
     match setting {
-        "state" => vec![value],
+        "up" if value == "on" => vec!["up"],
+        "up" => vec!["down"],
+        "txqlen" => vec!["txqueuelen", value],
+        "allmulti" => vec!["allmulticast", value],
         setting => vec![setting, value],
     }
 }
@@ -233,7 +269,7 @@ fn link_args<'a>(setting: &'a str, value: &'a str) -> Vec<&'a str> {
 pub struct Host<'a> {
     config: &'a Config,
     /// Outputs of ethtool queries, by interface and option, until the next write
-    queries: HashMap<(String, char), String>,
+    queries: HashMap<(String, &'static str), String>,
     /// While a session is rolled back, the modules that were loaded when it started
     initial_modules: Vec<String>,
 }
@@ -243,14 +279,17 @@ impl System for Host<'_> {
         match key {
             Key::Sysctl { name } => read_file(&sysctl_path(name)),
             Key::File { path } => read_file(path),
-            Key::Ethtool { dev, flag, setting } => {
+            Key::Ethtool {
+                dev,
+                group,
+                setting,
+            } => {
                 check_exists(dev)?;
-                self.ethtool_settings(dev, *flag)?
+                self.ethtool_settings(dev, *group)?
                     .into_iter()
                     .find_map(|(name, value)| (name == *setting).then_some(value))
                     .ok_or_else(|| {
-                        let query = ethtool_option(flag.to_ascii_lowercase());
-                        let error = format!("ethtool {query} {dev} shows no {setting}");
+                        let error = format!("ethtool {} {dev} shows no {setting}", group.query());
                         io::Error::new(io::ErrorKind::NotFound, error)
                     })
             }
@@ -279,8 +318,12 @@ impl System for Host<'_> {
         match key {
             Key::Sysctl { name } => fs::write(sysctl_path(name), value),
             Key::File { path } => fs::write(path, value),
-            Key::Ethtool { dev, flag, setting } => {
-                let mut args = vec![ethtool_option(*flag), dev.clone(), setting.clone()];
+            Key::Ethtool {
+                dev,
+                group,
+                setting,
+            } => {
+                let mut args = vec![group.option().to_owned(), dev.clone(), setting.clone()];
                 args.extend(value.split(' ').map(str::to_owned));
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 self.run("ethtool", &args).map(drop)
@@ -338,45 +381,45 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// The output of the ethtool option `ethtool_option(query)` for `dev`, run once until the
-    /// next write
-    pub fn ethtool_query(&mut self, dev: &str, query: char) -> io::Result<String> {
+    /// The output of the ethtool option `query`, like `-g`, for `dev`, run once until the next
+    /// write
+    pub fn ethtool_query(&mut self, dev: &str, query: &'static str) -> io::Result<String> {
         let id = (dev.to_owned(), query);
         if let Some(output) = self.queries.get(&id) {
             return Ok(output.clone());
         }
-        let output = self.run("ethtool", &[&ethtool_option(query), dev])?;
+        let output = self.run("ethtool", &[query, dev])?;
         self.queries.insert(id, output.clone());
         Ok(output)
     }
 
-    /// All settings the ethtool option of `flag` changes for `dev`, whose values its query
-    /// shows
-    pub fn ethtool_keys(&mut self, dev: &str, flag: char) -> io::Result<Vec<Key>> {
-        Ok(self
-            .ethtool_settings(dev, flag)?
-            .into_iter()
-            .map(|(setting, _)| Key::Ethtool {
-                dev: dev.into(),
-                flag,
-                setting,
-            })
-            .collect())
+    /// All settings of the kind `group` of `dev`, whose values its query shows
+    pub fn ethtool_keys(&mut self, dev: &str, group: Ethtool) -> io::Result<Vec<Key>> {
+        let settings = self.ethtool_settings(dev, group)?;
+        Ok(ethtool_keys(
+            dev,
+            group,
+            settings.into_iter().map(|(setting, _)| setting),
+        ))
     }
 
-    /// The settings the ethtool option of `flag` changes for `dev`, with their values. ice's
-    /// `--show-fec` shows the FEC encodings it supports, so its encoding comes from the FEC
-    /// modes it advertises.
-    fn ethtool_settings(&mut self, dev: &str, flag: char) -> io::Result<Vec<(String, String)>> {
-        if flag == 'F' && driver_module(dev).as_deref() == Some("ice") {
+    /// The settings of the kind `group` of `dev`, with their values. The `FEC_DRIVERS`'
+    /// `--show-fec` shows the encodings they support, so theirs comes from the FEC modes they
+    /// advertise.
+    pub fn ethtool_settings(
+        &mut self,
+        dev: &str,
+        group: Ethtool,
+    ) -> io::Result<Vec<(String, String)>> {
+        if group == Ethtool::Fec && fec_readable(dev) {
             let encoding = advertised_fec_encoding(&self.run("ethtool", &[dev])?);
             return Ok(encoding
                 .map(|e| ("encoding".into(), e))
                 .into_iter()
                 .collect());
         }
-        let output = self.ethtool_query(dev, flag.to_ascii_lowercase())?;
-        Ok(parse_ethtool(flag, &output))
+        let output = self.ethtool_query(dev, group.query())?;
+        Ok(parse_ethtool(group, &output))
     }
 
     /// The parameters a loaded module has, as `name=value` for modprobe
@@ -574,7 +617,7 @@ mod tests {
         );
         let ring = Key::Ethtool {
             dev: "ens1f0".into(),
-            flag: 'G',
+            group: Ethtool::Rings,
             setting: "rx".into(),
         };
         assert_eq!(ring.command("4096"), "ethtool -G ens1f0 rx 4096");

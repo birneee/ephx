@@ -1,74 +1,94 @@
-//! `modprobe`, `insmod` and `rmmod`, for the modules the policy names
+//! `insmod PATH PARAMS` and `rmmod NAME`, which the guardian runs for a program's
+//! `finit_module` and `delete_module`, like those of modprobe, insmod and rmmod, for the
+//! modules the policy names
 
-use std::fs;
+use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
-use super::{Error, Result, Shim, ethtool, refuse};
+use super::{Error, Result, Shim, refuse};
 use crate::{
     irq,
-    key::{self, BUILTIN, Host, Key, LOADED, UNLOADED},
-    sys,
+    key::{self, BUILTIN, Ethtool, Host, Key, LOADED, UNLOADED},
+    netdev, sys,
 };
 
 pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
-    let (options, operands): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.starts_with('-'));
-    let mut remove = tool == "rmmod";
-    let (mut all, mut show) = (false, false);
-    for option in options {
-        match (tool, option.as_str()) {
-            (_, "-q" | "--quiet" | "-v" | "--verbose" | "-s" | "--syslog") => {}
-            ("modprobe", "-b" | "--use-blacklist") => {}
-            ("modprobe", "-r" | "--remove") => remove = true,
-            ("modprobe", "-a" | "--all") => all = true,
-            ("modprobe", "-n" | "--dry-run" | "--show-depends" | "-c" | "--showconfig") => {
-                show = true
-            }
-            _ => return refuse(format!("{tool} {option} is not supported by ephx")),
-        }
-    }
-    // only now, as an option after the showing one may be one ephx refuses
-    if show {
-        return shim.passthrough(tool, args);
-    }
-    let Some((module, params)) = operands.split_first() else {
+    let Some((module, params)) = args.split_first() else {
         return refuse(format!("{tool} needs a module"));
     };
-    if !remove && !all {
-        params.iter().try_for_each(|p| check_parameter(p))?;
+    if tool == "rmmod" {
+        unload_module(shim, &key::module_name(module))?;
+        return Ok(0);
     }
-    match (tool, remove || all) {
-        ("insmod", _) => {
-            // resolved as the caller, allowed and a plain file, before root opens it
-            shim.session()?;
-            let path = sys::as_caller(|| fs::canonicalize(module))?;
-            let path = path.to_string_lossy().into_owned();
-            shim.rules
-                .allows_module(&key::module_name(&path), Some(&path))
-                .or_else(refuse)?;
-            if !sys::as_caller(|| fs::metadata(&path))?.is_file() {
-                return refuse(format!("{path} is not a file"));
-            }
-            let mut load = vec!["insmod".to_owned(), path.clone()];
-            load.extend(params.iter().map(|p| p.to_string()));
-            let name = Host::new(&shim.config).module_file_name(&path)?;
-            self::load(shim, &name, Some(&path), load)?;
-        }
-        (_, true) => {
-            for module in &operands {
-                let name = key::module_name(module);
-                match remove {
-                    true => unload(shim, &name)?,
-                    false => load(shim, &name, None, vec!["modprobe".into(), name.clone()])?,
-                }
-            }
-        }
-        (_, false) => {
-            let name = key::module_name(module);
-            let mut load = vec!["modprobe".to_owned(), name.clone()];
-            load.extend(params.iter().map(|p| p.to_string()));
-            self::load(shim, &name, None, load)?;
-        }
+    params.iter().try_for_each(|p| check_parameter(p))?;
+    // resolved as the caller, allowed and a plain file, before root opens it
+    shim.session()?;
+    let path = sys::with_real_ids(|| fs::canonicalize(module))?;
+    let path = path.to_string_lossy().into_owned();
+    // a file modprobe loads for a listed module, or one it depends on, is loaded by name
+    if let Some(name) = listed_module_at(shim, &path) {
+        let mut command = vec!["modprobe".to_owned(), name.clone()];
+        command.extend(params.iter().cloned());
+        load_module(shim, &name, None, command)?;
+        return Ok(0);
     }
+    shim.rules
+        .allows_module(&key::module_name(&path), Some(&path))
+        .or_else(refuse)?;
+    if !sys::with_real_ids(|| fs::metadata(&path))?.is_file() {
+        return refuse(format!("{path} is not a file"));
+    }
+    if shim.rules.modules.any != Some(true) {
+        check_only_root_can_replace(&path)?;
+    }
+    let mut command = vec!["insmod".to_owned(), path.clone()];
+    command.extend(params.iter().cloned());
+    let name = shim.host().module_file_name(&path)?;
+    shim.rules
+        .allows_module(&name, Some(&path))
+        .or_else(refuse)?;
+    load_module(shim, &name, Some(&path), command)?;
     Ok(0)
+}
+
+/// The module whose file modprobe loads is `path`, of those the policy names and those they
+/// depend on, so that loading that file is loading the module by name, like
+/// `insmod $(modinfo -n dummy)`, modprobe's dependencies, or a program's finit_module.
+/// modinfo runs as root on the policy's names only, never on the caller's file.
+fn listed_module_at(shim: &Shim, path: &str) -> Option<String> {
+    let host = shim.host();
+    // modprobe's files are named after their module
+    let named = key::module_name(path);
+    let listed = shim.rules.modules.load.iter().filter(|m| !m.contains('/'));
+    let mut names = listed
+        .flat_map(|m| {
+            let name = key::module_name(m);
+            let dependencies = host.module_dependencies(&name).unwrap_or_default();
+            std::iter::once(name).chain(dependencies)
+        })
+        .filter(|name| key::module_name(name) == named);
+    names.find(|name| {
+        host.run("modinfo", &["-n", name])
+            .and_then(|file| fs::canonicalize(file.trim()))
+            .is_ok_and(|file| file.to_string_lossy() == path)
+    })
+}
+
+/// Refuses a file named by the policy that someone but root could replace, as by then the
+/// path wouldn't tell what is loaded: the file and every directory above it must be root's
+/// and writable by root alone, or be sticky directories, like `/nix/store`, where nobody may
+/// replace root's entries
+fn check_only_root_can_replace(path: &str) -> Result<()> {
+    for file in Path::new(path).ancestors() {
+        let metadata = sys::with_real_ids(|| fs::metadata(file))?;
+        let sticky = metadata.is_dir() && metadata.mode() & libc::S_ISVTX != 0;
+        if metadata.uid() != 0 || (metadata.mode() & 0o022 != 0 && !sticky) {
+            return refuse(format!(
+                "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, `modules.any` allows any",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a module parameter that isn't `name=value` in plain characters: kmod hands
@@ -88,33 +108,31 @@ fn check_parameter(parameter: &str) -> Result<()> {
     }
 }
 
-fn load(shim: &Shim, name: &str, path: Option<&str>, load: Vec<String>) -> Result<()> {
-    shim.rules.allows_module(name, path).or_else(refuse)?;
+/// Loads `name`, which the policy allows, by `command`
+fn load_module(shim: &Shim, name: &str, path: Option<&str>, command: Vec<String>) -> Result<()> {
     if key::module_state(name) != UNLOADED {
         return Ok(());
     }
     // modprobe loads dependencies too, which the rollback unloads after the module
     let dependencies = match path {
         Some(_) => vec![],
-        None => Host::new(&shim.config)
+        None => shim
+            .host()
             .module_dependencies(name)
             .map_err(|e| Error::Failed(e.to_string()))?,
     };
     let observed = dependencies
         .into_iter()
-        .map(|dependency| Key::Module {
-            load: vec!["modprobe".into(), dependency.clone()],
-            name: dependency,
-        })
+        .map(|dependency| Key::modprobe(&dependency, vec![]))
         .collect();
     let key = Key::Module {
         name: name.into(),
-        load,
+        load: command,
     };
     shim.apply(vec![(key, LOADED.into())], observed)
 }
 
-fn unload(shim: &Shim, name: &str) -> Result<()> {
+fn unload_module(shim: &Shim, name: &str) -> Result<()> {
     shim.rules.allows_module(name, None).or_else(refuse)?;
     // the modules using it are unloaded with it
     let users = key::module_users(name);
@@ -131,7 +149,7 @@ fn unload(shim: &Shim, name: &str) -> Result<()> {
         BUILTIN => return refuse(format!("{name} is built into the kernel")),
         _ => return Ok(()),
     }
-    let mut host = Host::new(&shim.config);
+    let mut host = shim.host();
     // a module the session loaded is unloaded under the key it was loaded with, so that the
     // rollback, undoing this first, loads it the same way
     let loaded_by_session = shim
@@ -147,8 +165,8 @@ fn unload(shim: &Shim, name: &str) -> Result<()> {
     let (key, observed) = match loaded_by_session {
         Some(key) => (key, vec![]),
         None => (
-            loaded(&host, name),
-            lost_with(shim, &mut host, name, &users)?,
+            reload_key(&host, name),
+            keys_lost_on_unload(shim, &mut host, name, &users)?,
         ),
     };
     shim.apply(vec![(key, UNLOADED.into())], observed)
@@ -156,13 +174,8 @@ fn unload(shim: &Shim, name: &str) -> Result<()> {
 
 /// The key of the loaded module `name`, which the rollback loads again with the parameters
 /// it has now
-fn loaded(host: &Host, name: &str) -> Key {
-    let mut load = vec!["modprobe".to_owned(), name.to_owned()];
-    load.extend(host.module_parameters(name));
-    Key::Module {
-        name: name.into(),
-        load,
-    }
+fn reload_key(host: &Host, name: &str) -> Key {
+    Key::modprobe(name, host.module_parameters(name))
 }
 
 /// What unloading `name`, loaded before the session, takes along and loading it again
@@ -170,10 +183,21 @@ fn loaded(host: &Host, name: &str) -> Key {
 /// rollback restores them in reverse order: it waits for the interfaces, writes their settings
 /// back, which may take the link down for a moment, waits for the host's network
 /// configuration, loads the modules using it, and then pins the interrupts of all of them.
-fn lost_with(shim: &Shim, host: &mut Host, name: &str, users: &[String]) -> Result<Vec<Key>> {
-    if !shim.rules.reload.iter().any(|module| module == name) {
+fn keys_lost_on_unload(
+    shim: &Shim,
+    host: &mut Host,
+    name: &str,
+    users: &[String],
+) -> Result<Vec<Key>> {
+    if !shim
+        .rules
+        .modules
+        .unload
+        .iter()
+        .any(|module| module == name)
+    {
         return refuse(format!(
-            "{name} was loaded before the session, and loading it again would lose the configuration of its devices; the policy's `reload` doesn't list it"
+            "{name} was loaded before the session, and loading it again would lose the configuration of its devices; the policy's `modules.unload` doesn't list it"
         ));
     }
     let interfaces = key::module_interfaces(name);
@@ -190,14 +214,14 @@ fn lost_with(shim: &Shim, host: &mut Host, name: &str, users: &[String]) -> Resu
     }
     // the rollback goes backwards, so loads a module before those using it, each with its
     // parameters instead of as another's dependency
-    lost.extend(users.iter().rev().map(|user| loaded(host, user)));
+    lost.extend(users.iter().rev().map(|user| reload_key(host, user)));
     if !interfaces.is_empty() {
         lost.push(Key::Network {
             devs: interfaces.clone(),
         });
     }
     for interface in &interfaces {
-        let mut unrestorable = ethtool::lost_rules(host, interface);
+        let mut unrestorable = netdev::lost_with(host, interface, Ethtool::Channels);
         unrestorable.extend(lost_devices(host, interface)?);
         if !unrestorable.is_empty() {
             return refuse(format!(
@@ -205,7 +229,7 @@ fn lost_with(shim: &Shim, host: &mut Host, name: &str, users: &[String]) -> Resu
                 unrestorable.join(" and ")
             ));
         }
-        lost.extend(ethtool::device_keys(host, interface)?);
+        lost.extend(netdev::device_keys(host, interface)?);
     }
     if !interfaces.is_empty() {
         lost.push(Key::Interfaces { devs: interfaces });

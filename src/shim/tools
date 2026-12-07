@@ -1,7 +1,0 @@
-sudo
-sysctl
-ethtool
-ip
-modprobe
-insmod
-rmmod

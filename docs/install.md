@@ -5,6 +5,17 @@
 - Linux 5.14 or newer, with cgroup v2 as the only hierarchy, mounted at `/sys/fs/cgroup`.
   The session's socket for BPF tokens needs Linux 6.11 and unprivileged user namespaces,
   which Ubuntu 23.10 and newer restrict (`kernel.apparmor_restrict_unprivileged_userns`).
+- FUSE (`/dev/fuse`), through which programs write files below `/proc` and `/sys`.
+- The BPF LSM, which confines the capability through which a session changes interfaces:
+  `bpf` in `/sys/kernel/security/lsm`, the kernel's BTF at `/sys/kernel/btf/vmlinux`, and a
+  bpffs at `/sys/fs/bpf`. NixOS, Fedora, RHEL and openSUSE activate it; Ubuntu's stock
+  kernels build it but don't, so add `bpf` to the kernel's `lsm=` parameter, after the
+  modules `/sys/kernel/security/lsm` lists, e.g. in `GRUB_CMDLINE_LINUX`.
+  `install.sh` refuses to install without it.
+- For interface settings, tools that set them by netlink: iproute2, and `ethtool` 5.6
+  (2020) or newer. Setting by the older `SIOCETHTOOL` ioctl, as `ethtool` before that and
+  some libraries do, is refused in a session, see [session.md](session.md#interfaces).
+- To build, clang, which compiles the BPF programs (`CLANG` names another).
 - The tools ephx runs for the user: `bash`, `ethtool`, iproute2 (`ip`, `tc`), kmod
   (`modprobe`, `insmod`, `rmmod`, `modinfo`) and procps (`sysctl`).
 - x86_64 or aarch64 for the Nix build, and x86_64 for the VM test; Cargo builds for any
@@ -49,11 +60,9 @@ ssh -t host sudo usermod -aG ephx alice
 |---|---|
 | `/usr/local/bin/ephx` | the binary, setuid root, executable only by the group |
 | `/etc/ephx.toml` | the policy, the default one unless you pass one |
-| `/usr/lib/ephx/shims/` | the shims of the tools and of the commands the policy gives capabilities, written by `ephx shims` |
 
 ephx creates `/run/ephx`, `/var/log/ephx` and its cgroup itself. Run `install.sh` again to
-update the binary, or after changing which commands the policy gives capabilities; without
-a policy argument it keeps the installed one.
+update the binary; without a policy argument it keeps the installed one.
 
 ## Uninstalling
 
@@ -77,7 +86,7 @@ sudo ./uninstall.sh --purge
         {
           programs.ephx = {
             enable = true;
-            settings = { /* the policy, see policy.md, as Nix */ };
+            settings = { version = 1; /* the policy, see policy.md, as Nix */ };
           };
           users.users.alice.extraGroups = [ "ephx" ];
         }
@@ -87,9 +96,9 @@ sudo ./uninstall.sh --purge
 }
 ```
 
-The module installs ephx as a setuid wrapper that only the group may execute, the shims,
+The module installs ephx as a setuid wrapper that only the group may execute,
 `/etc/ephx.toml` from `settings`, and `/var/log/ephx`. It writes no default policy: with
 empty `settings`, sessions may change nothing. `programs.ephx.group` renames the group,
-whose rules then go under `[groups.<name>]`. Removing the module removes the wrapper, the
-shims and the policy; `/var/log/ephx` and the cgroup `/sys/fs/cgroup/ephx` stay until you
+whose rules then go under `[groups.<name>]`. Removing the module removes the wrapper and the
+policy; `/var/log/ephx` and the cgroup `/sys/fs/cgroup/ephx` stay until you
 delete them.

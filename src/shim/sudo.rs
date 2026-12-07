@@ -1,9 +1,12 @@
-//! `sudo`, which never runs the caller's command line as root: it dispatches to the tool's
-//! shim, which changes what the policy allows itself and runs only fixed queries as root
+//! `sudo`, a prefix that changes nothing: the command runs as if called without it, as the
+//! caller with the capabilities it has, as ephx replaces `sudo` without its setuid bit
 
-use super::{Result, Shim, refuse, write};
+use std::{os::unix::process::CommandExt, process::Command};
 
-pub fn run(shim: &mut Shim, args: &[String]) -> Result<i32> {
+use super::{Result, refuse};
+use crate::sys;
+
+pub fn run(args: &[String]) -> Result<i32> {
     let (command, credentials_only) = parse(args)?;
     let Some((command, args)) = command.split_first() else {
         return match credentials_only {
@@ -11,12 +14,10 @@ pub fn run(shim: &mut Shim, args: &[String]) -> Result<i32> {
             false => refuse("sudo needs a command"),
         };
     };
-    shim.sudo = true;
-    match command.rsplit('/').next().unwrap_or(command) {
-        "tee" => write::tee(shim, args),
-        "sh" | "bash" | "dash" => write::shell(shim, args),
-        _ => shim.run_tool(command, args),
-    }
+    // ephx replaces sudo without its setuid bit; never as root by another name, like a hard
+    // link to the setuid program
+    sys::drop_setuid()?;
+    Err(Command::new(command).args(args).exec().into())
 }
 
 /// Strips sudo's options, returning the command and whether they only managed credentials,

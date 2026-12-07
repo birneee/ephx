@@ -9,11 +9,15 @@ pub mod history;
 pub mod irq;
 pub mod journal;
 pub mod key;
+pub mod lsm;
+pub mod namespace;
+pub mod netdev;
 pub mod protect;
 pub mod report;
 pub mod shim;
 pub mod state;
 pub mod sys;
+pub mod syscalls;
 
 use std::os::unix::process::ExitStatusExt;
 

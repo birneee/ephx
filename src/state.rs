@@ -10,11 +10,14 @@ use std::{
 };
 
 use crate::{
-    config::{self, Config},
+    config::Config,
     history::{self, Event, Log, Record},
     journal::Session,
     sys,
 };
+
+const RUN_DIR: &str = "/run/ephx";
+const LOG_DIR: &str = "/var/log/ephx";
 
 /// Only root, as which every ephx runs, opens the lock files: whoever can open one can take
 /// a shared lock on it, which would keep ephx from ever taking its own
@@ -22,7 +25,7 @@ const LOCK_MODE: u32 = 0o600;
 
 pub struct State {
     pub dir: PathBuf,
-    pub log: Log,
+    pub history: Log,
 }
 
 /// Holds the journal lock until dropped
@@ -31,8 +34,8 @@ pub struct JournalLock(#[allow(dead_code)] File);
 impl State {
     pub fn new(config: &Config) -> State {
         State {
-            dir: config::RUN_DIR.into(),
-            log: Log::new(Path::new(config::LOG_DIR), &config.log),
+            dir: RUN_DIR.into(),
+            history: Log::new(Path::new(LOG_DIR), &config.log),
         }
     }
 
@@ -99,7 +102,7 @@ impl State {
 
     /// Appends an event of `session` to the history; the caller holds the journal lock
     pub fn log(&self, _lock: &JournalLock, session: &Session, event: Event) -> io::Result<()> {
-        self.log.append(&Record {
+        self.history.append(&Record {
             time: history::now(),
             session: session.id.clone(),
             user: session.user.clone(),
@@ -114,14 +117,14 @@ pub fn boot_id() -> String {
         .unwrap_or_default()
 }
 
-/// Whether the current process is in the cgroup of `session`, or below it
-pub fn in_cgroup(session: &Session) -> io::Result<bool> {
-    let own = fs::read_to_string("/proc/self/cgroup")?;
+/// Whether `/proc/{process}` is in `cgroup`, or below it
+pub fn process_in_cgroup(process: &str, cgroup: &Path) -> io::Result<bool> {
+    let own = fs::read_to_string(format!("/proc/{process}/cgroup"))?;
     let own = own
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .unwrap_or_default();
-    let Ok(relative) = session.cgroup.strip_prefix("/sys/fs/cgroup") else {
+    let Ok(relative) = cgroup.strip_prefix("/sys/fs/cgroup") else {
         return Ok(false);
     };
     Ok(Path::new(own).starts_with(Path::new("/").join(relative)))

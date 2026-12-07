@@ -1,6 +1,6 @@
 use std::{path::Path, process::ExitCode};
 
-use ephx::{client, config, guardian, message, report, shim, sys};
+use ephx::{client, config, guardian, message, namespace, report, shim, sys};
 
 const USAGE: &str = "\
 usage: ephx                     a shell in which changes are journaled and rolled back at exit
@@ -11,19 +11,32 @@ usage: ephx                     a shell in which changes are journaled and rolle
                                 shows your last N sessions (10), with -a everyone's, with
                                 -v every setting a command changed along
        ephx check               asks the session for a BPF token and an AF_XDP socket
-       ephx shims DIR           as root, writes the shims the policy needs into DIR
 
-In a session, sudo, sysctl, ethtool, ip, modprobe, insmod, rmmod and the commands configured
-with capabilities are ephx's shims: they check each change against /etc/ephx.toml and
-journal it, so that it is rolled back when the session ends. Only one session runs at a
-time; while one runs, ephx exits with 75.";
+In a session, every change, a write below /proc and /sys, a module loaded or unloaded, or an
+interface's setting, is checked against /etc/ephx.toml and journaled, so that it is rolled
+back when the session ends; sudo runs a command as you, and the commands configured with
+capabilities get them. Only one session runs at a time; while one runs, ephx
+exits with 75.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // what the session's mount namespace replaced by ephx
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.file_name().is_some_and(|name| name == "sudo") {
+            return code(shim::sudo(args));
+        }
+        if namespace::kept_path(&exe).exists() {
+            return code(shim::run_with_caps(&exe, args));
+        }
+    }
+    if namespace::runs_copy() {
+        message!("ephx: in the session, run ephx's commands outside it");
+        return ExitCode::FAILURE;
+    }
     match args.first().map(String::as_str) {
-        // the shims in a session's PATH are scripts running `ephx --shim TOOL -- ARGS`
+        // what the guardian runs for the system calls and requests of the session's programs
         Some("--shim") => match &args[1..] {
-            [tool, rest @ ..] => code(shim::main(
+            [tool, rest @ ..] => code(shim::run_internal(
                 tool,
                 rest.strip_prefix(&["--".into()]).unwrap_or(rest).to_vec(),
             )),
@@ -52,17 +65,7 @@ fn main() -> ExitCode {
             }
             run(|config| report::history(config, all, verbose, count).map(|()| 0))
         }
-        Some("check") => match check() {
-            Ok(failed) => code(failed),
-            Err(e) => {
-                message!("ephx: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        Some("shims") => match &args[1..] {
-            [dir] => run(|config| write_shims(config, Path::new(dir)).map(|()| 0)),
-            _ => usage("shims needs a directory"),
-        },
+        Some("check") => exit(check()),
         Some("-c") if args.len() > 1 => {
             let command = args[1..].to_vec();
             run(|config| guardian::run(config, command))
@@ -75,7 +78,7 @@ fn main() -> ExitCode {
 /// Asks the running session for what it grants, as an experiment of the caller would, and
 /// returns how many of the requests were refused
 fn check() -> std::io::Result<i32> {
-    sys::Caller::current()?.drop_privileges()?;
+    sys::Caller::current()?.drop_privileges(&[])?;
     sys::make_dumpable()?;
     client::unshare_user_namespace()?;
     let socket = Path::new(client::SOCKET);
@@ -96,16 +99,12 @@ fn check() -> std::io::Result<i32> {
     Ok(failed)
 }
 
-/// Only for root itself: as a setuid program, ephx would write them for anyone, anywhere
-fn write_shims(config: &config::Config, dir: &Path) -> std::io::Result<()> {
-    if sys::real_uid() != 0 {
-        return Err(std::io::Error::other("writing shims needs root"));
-    }
-    shim::write_scripts(config, dir, &std::env::current_exe()?)
+fn run(f: impl FnOnce(&config::Config) -> std::io::Result<i32>) -> ExitCode {
+    exit(config::load().and_then(|config| f(&config)))
 }
 
-fn run(f: impl FnOnce(&config::Config) -> std::io::Result<i32>) -> ExitCode {
-    let result = config::load().and_then(|config| f(&config));
+/// The exit code of `result`, an error shown
+fn exit(result: std::io::Result<i32>) -> ExitCode {
     match result {
         Ok(status) => code(status),
         Err(e) => {

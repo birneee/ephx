@@ -1,16 +1,18 @@
 //! Commands the policy gives capabilities, like `perf` with `perfmon`, run as the caller
 
-use std::{
-    fs,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::PathBuf,
-    process::Command,
-};
+use std::{os::unix::process::CommandExt, path::Path, process::Command};
 
 use super::{Error, Result, Shim};
-use crate::{config::Config, exit_code, history::Event, sys};
+use crate::{exit_code, history::Event, sys};
 
-pub fn run(shim: &Shim, command: &str, caps: &[String], args: &[String]) -> Result<i32> {
+/// Runs `program`, the command `command` the session kept, as the caller with `caps`
+pub fn run(
+    shim: &Shim,
+    command: &str,
+    caps: &[String],
+    program: &Path,
+    args: &[String],
+) -> Result<i32> {
     shim.session()?;
     let numbers = caps
         .iter()
@@ -19,15 +21,14 @@ pub fn run(shim: &Shim, command: &str, caps: &[String], args: &[String]) -> Resu
                 .ok_or_else(|| Error::Failed(format!("unknown capability {cap} in the config")))
         })
         .collect::<Result<Vec<_>>>()?;
-    let program = resolve(&shim.config, command)?;
     let caller = shim.caller.clone();
     let mut child = Command::new(program);
-    child.args(args);
+    child.arg0(command).args(args);
     // SAFETY: the shim is single-threaded, so the child may allocate before it execs
     unsafe {
         child.pre_exec(move || {
             sys::reset_signals()?;
-            caller.drop_privileges_keeping(&numbers)
+            caller.drop_privileges(&numbers)
         })
     };
     let mut child = child.spawn()?;
@@ -40,20 +41,4 @@ pub fn run(shim: &Shim, command: &str, caps: &[String], args: &[String]) -> Resu
         exit,
     })?;
     Ok(exit)
-}
-
-/// The program `command` names: a path as configured, or a name where the system's tools are,
-/// never a program of that name the caller put first in PATH
-fn resolve(config: &Config, command: &str) -> Result<PathBuf> {
-    let program = match command.contains('/') {
-        true => PathBuf::from(command),
-        false => config.tool(command),
-    };
-    match fs::metadata(&program) {
-        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Ok(program),
-        _ => Err(Error::Failed(format!(
-            "{command} is not an executable at {}",
-            program.display()
-        ))),
-    }
 }

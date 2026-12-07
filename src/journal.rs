@@ -1,7 +1,7 @@
 //! The running session in `session.json`, the authority for undoing its changes
 
 use std::{
-    fs,
+    fmt, fs,
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -36,6 +36,11 @@ pub struct Session {
     /// when it ends, as its processes may pass descriptors on
     #[serde(default)]
     pub granted: Vec<Granted>,
+    /// What the guardian gives the shims it starts, by which they know it started them: only
+    /// root reads this file, and a process a setuid program became shows nobody its
+    /// environment
+    #[serde(default)]
+    pub secret: String,
     /// In the order they were applied
     pub changes: Vec<Change>,
     /// Change, refused and exec events logged so far, and those beyond the limit
@@ -125,7 +130,9 @@ impl Session {
     }
 }
 
-#[derive(Debug, PartialEq)]
+/// How undoing a change ended, in the history as `ok`, `unchanged` or `failed: error`
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(into = "String", from = "String")]
 pub enum Outcome {
     Restored,
     /// The old value is back already, or the change was never applied
@@ -138,11 +145,37 @@ impl Outcome {
         matches!(self, Outcome::Failed(_))
     }
 
-    pub fn describe(&self) -> String {
+    /// The outcome without its error
+    pub fn kind(&self) -> &'static str {
         match self {
-            Outcome::Restored => "ok".into(),
-            Outcome::Unchanged => "unchanged".into(),
-            Outcome::Failed(error) => format!("failed: {error}"),
+            Outcome::Restored => "ok",
+            Outcome::Unchanged => "unchanged",
+            Outcome::Failed(_) => "failed",
+        }
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Outcome::Failed(error) => write!(f, "failed: {error}"),
+            outcome => f.write_str(outcome.kind()),
+        }
+    }
+}
+
+impl From<Outcome> for String {
+    fn from(outcome: Outcome) -> String {
+        outcome.to_string()
+    }
+}
+
+impl From<String> for Outcome {
+    fn from(text: String) -> Outcome {
+        match text.as_str() {
+            "ok" => Outcome::Restored,
+            "unchanged" => Outcome::Unchanged,
+            _ => Outcome::Failed(text.strip_prefix("failed: ").unwrap_or(&text).to_owned()),
         }
     }
 }
@@ -170,8 +203,9 @@ pub fn changed_outside<'a>(
 ) -> Vec<(&'a Change, String)> {
     last_changes(changes)
         .into_iter()
-        // a key that was gone comes back with a default, like the queue of a NIC, and
-        // one whose change was pending holds whatever that change got to
+        // a key that was gone comes back with a default, like the queue of a NIC, and one
+        // whose last change is pending holds whatever that change got to: a shim's that died,
+        // or an interface's setting the session's programs didn't change since it started
         .filter(|change| ![GONE, PENDING].contains(&&*change.new))
         // a key that can't be read fails its rollback
         .filter_map(|change| match system.read(&change.key) {
@@ -300,6 +334,29 @@ pub mod tests {
         assert_eq!(system.read(&sysctl("rps")).unwrap(), "3");
     }
 
+    /// a setting journaled as pending when the session started, then changed by a shim and
+    /// by a program, read back, is restored, and changed outside only after that
+    #[test]
+    fn restores_settings_changed_by_shims_and_programs() {
+        let mut system = FakeSystem::default();
+        system.write(&sysctl("mtu"), "4000").unwrap();
+        let changes = [
+            change("mtu", "1500", PENDING),
+            change("mtu", "1500", "9000"),
+            change("mtu", "9000", "4000"),
+        ];
+        assert!(changed_outside(&changes, &mut system).is_empty());
+        system.write(&sysctl("mtu"), "1400").unwrap();
+        assert_eq!(changed_outside(&changes, &mut system).len(), 1);
+        system.write(&sysctl("mtu"), "4000").unwrap();
+        assert!(rollback(&changes, &[], &mut system, |_, _, _| {}));
+        assert_eq!(system.read(&sysctl("mtu")).unwrap(), "1500");
+        // a setting the programs didn't touch since it was journaled is restored whatever it has
+        let untouched = [change("rps", "0", PENDING)];
+        system.write(&sysctl("rps"), "3").unwrap();
+        assert!(changed_outside(&untouched, &mut system).is_empty());
+    }
+
     #[test]
     fn restores_keys_that_were_gone() {
         let mut system = FakeSystem::default();
@@ -376,6 +433,7 @@ pub mod tests {
             modules: vec![],
             carriers: vec![],
             granted: vec![],
+            secret: String::new(),
             changes: vec![],
             events: 0,
             events_dropped: 0,

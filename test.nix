@@ -1,6 +1,35 @@
-{ pkgs, module }:
+# the VM test, on the kernel of `kernelPackages`
+{
+  pkgs,
+  module,
+  nrr,
+  kernelPackages,
+}:
 let
-  # an experiment as students write it, with sudo, unchanged
+  inherit (kernelPackages) kernel;
+  # a module of the experiment's own, built out of tree, as a driver under development is
+  ownModule = pkgs.stdenv.mkDerivation {
+    name = "ephx-own-module";
+    src = pkgs.writeTextDir "own.c" ''
+      #include <linux/module.h>
+      MODULE_LICENSE("GPL");
+      static int __init own_init(void) { return 0; }
+      static void __exit own_exit(void) {}
+      module_init(own_init);
+      module_exit(own_exit);
+    '';
+    nativeBuildInputs = kernel.moduleBuildDependencies;
+    makeFlags = kernelPackages.kernelModuleMakeFlags ++ [
+      "-C"
+      "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+      "M=$(PWD)"
+      "modules"
+    ];
+    preBuild = "echo 'obj-m := own.o' > Kbuild";
+    installPhase = "install -D own.ko $out/own.ko";
+  };
+  inherit (import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs) snakeOilPrivateKey snakeOilPublicKey;
+  # an experiment as users write it, with sudo, unchanged
   bench = pkgs.writeShellScript "bench" ''
     set -e
     # its arguments, from ephx -c
@@ -40,6 +69,43 @@ let
     out.connect("\0ephx-receiver")
     socket.send_fds(out, [b"x"], fds)
   '';
+  # RTM_SETLINK of lo without a change mask, which the kernel takes as all flags changing:
+  # up, and noarp
+  allflags = pkgs.writeScript "allflags" ''
+    #!${pkgs.python3}/bin/python3
+    import socket, struct, sys
+    netlink = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    ifinfo = struct.pack("BxHiII", 0, 0, socket.if_nametoindex("lo"), 0x1 | 0x80, 0)
+    netlink.send(struct.pack("IHHII", 16 + len(ifinfo), 19, 0x1 | 0x4, 1, 0) + ifinfo)
+    error = struct.unpack("i", netlink.recv(4096)[16:20])[0]
+    print("netlink error", error, "Operation not permitted" if error == -1 else "")
+    sys.exit(error != 0)
+  '';
+  # in the session: takes a netlink socket of another network namespace, and sets the MTU of
+  # its lo, whose index and name are those of an allowed device of the host
+  foreign = pkgs.writeScript "foreign" ''
+    #!${pkgs.python3}/bin/python3
+    import socket, struct
+    inbox = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    inbox.bind("\0ephx-foreign")
+    _, fds, _, _ = socket.recv_fds(inbox, 16, 1)
+    netlink = socket.socket(fileno=fds[0])
+    ifinfo = struct.pack("BxHiII", 0, 0, 1, 0, 0) + struct.pack("HHI", 8, 4, 1300)
+    netlink.send(struct.pack("IHHII", 16 + len(ifinfo), 19, 0x1 | 0x4, 1, 0) + ifinfo)
+    print("netlink error", struct.unpack("i", netlink.recv(4096)[16:20])[0], flush=True)
+  '';
+  # as root: passes a netlink socket of the network namespace `other` to `foreign`
+  sender = pkgs.writeScript "sender" ''
+    #!${pkgs.python3}/bin/python3
+    import os, socket
+    out = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    out.connect("\0ephx-foreign")
+    os.setns(os.open("/run/netns/other", os.O_RDONLY), os.CLONE_NEWNET)
+    netlink = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    socket.send_fds(out, [b"x"], [netlink.fileno()])
+  '';
+  # makes the system calls behind the shims itself, as programs in other languages do
+  syscalls = pkgs.runCommandCC "ephx-syscalls" { } "$CC -O2 -Wall -Werror -pthread -o $out ${./tests/syscalls.c}";
   # starts ephx with SIGCHLD ignored, which a setuid program inherits
   ignoring = pkgs.writeScript "ignoring" ''
     #!${pkgs.python3}/bin/python3
@@ -82,11 +148,13 @@ pkgs.testers.runNixOSTest {
     { ... }:
     {
       imports = [ module ];
+      boot.kernelPackages = kernelPackages;
       programs.ephx = {
         enable = true;
         settings = {
+          version = 1;
           stop_timeout = "2s";
-          protected_interfaces = [ "eth1" ];
+          protected_netdevs = [ "eth1" ];
           log = {
             max_size = "8K";
             keep = 1;
@@ -102,6 +170,8 @@ pkgs.testers.runNixOSTest {
                 4096
                 268435456
               ];
+              # any value, so also by a program writing its file
+              "net.core.netdev_max_backlog" = true;
               # allowed, but an action or with side effects, which ephx refuses anyway
               "vm.drop_caches" = true;
               "net.ipv4.ip_forward" = true;
@@ -110,29 +180,70 @@ pkgs.testers.runNixOSTest {
                 "cubic"
               ];
             };
-            modules = [
-              "dummy"
-              "e1000e"
-              "/home/alice/patched.ko.xz"
-            ];
-            reload = [ "e1000e" ];
-            files = [
-              "/proc/irq/*/smp_affinity_list"
+            modules = {
+              load = [
+                "dummy"
+                "e1000e"
+                "/opt/drivers/patched.ko.xz"
+                # allowed, but alice could replace it
+                "/home/alice/own.ko.xz"
+              ];
+              unload = [ "e1000e" ];
+            };
+            sysfs = [
               "/sys/class/net/lo/queues/rx-0/rps_cpus"
-              # allowed, but an alias of a file with side effects, or a path out of /proc
+              # allowed, but an alias of a file with side effects
               "/sys/bus/cpu/devices/cpu*/online"
-              "/proc/*/root/tmp/ephx-target"
               "/sys/kernel/mm/transparent_hugepage/enabled"
             ];
-            interfaces = [
-              "eth1"
-              "lo"
-              "dummy0"
-              "eth2"
+            procfs = [
+              "/proc/irq/*/smp_affinity_list"
+              # allowed, but a path out of /proc
+              "/proc/*/root/tmp/ephx-target"
             ];
-            caps.perf = [ "perfmon" ];
-            memlock = "64M";
-            bpf = {
+            netdev =
+              let
+                everything = {
+                  link = {
+                    mtu = true;
+                    txqlen = true;
+                    up = true;
+                    promisc = true;
+                    allmulti = true;
+                  };
+                  rings = {
+                    rx = true;
+                    tx = true;
+                  };
+                  channels = true;
+                  coalesce = true;
+                  pause = true;
+                  features = true;
+                  privflags = true;
+                  fec = true;
+                  af_xdp = true;
+                  xdp = true;
+                };
+              in
+              {
+                # protected, so nothing anyway
+                eth1 = everything;
+                lo = everything;
+                "dummy*" = everything;
+                # rx rings only up to 2048, which e1000e would take up to 4096
+                eth2 = everything // {
+                  rings = {
+                    rx = [
+                      64
+                      2048
+                    ];
+                    tx = true;
+                  };
+                };
+              };
+            capabilities.perf = [ "perfmon" ];
+            rlimits.memlock = "64M";
+            bpf_token = {
               cmds = [
                 "map_create"
                 "prog_load"
@@ -142,14 +253,18 @@ pkgs.testers.runNixOSTest {
               progs = [ "xdp" ];
               attachs = [ "xdp" ];
             };
-            af_xdp = true;
           };
+          users.bob.modules.any = true;
         };
       };
       users.users.alice = {
         isNormalUser = true;
         extraGroups = [ "ephx" ];
+        openssh.authorizedKeys.keys = [ snakeOilPublicKey ];
       };
+      # for nix-run-remote from `client`, which copies programs into alice's own store
+      services.openssh.enable = true;
+      virtualisation.diskSize = 4096;
       users.users.bob = {
         isNormalUser = true;
         extraGroups = [ "ephx" ];
@@ -195,6 +310,24 @@ pkgs.testers.runNixOSTest {
       ];
     };
 
+  # nix-run-remote's client, which starts sessions on `machine` over ssh
+  nodes.client = {
+    environment.systemPackages = [ nrr ];
+    # no network in the VM: the installable evaluates to a preloaded store path
+    virtualisation.additionalPaths = [
+      pkgs.path
+      pkgs.bash
+    ];
+    virtualisation.memorySize = 3072;
+    virtualisation.diskSize = 8192;
+    nix.settings.substituters = pkgs.lib.mkForce [ ];
+    programs.ssh.extraConfig = ''
+      BatchMode yes
+      StrictHostKeyChecking no
+      UserKnownHostsFile /dev/null
+    '';
+  };
+
   testScript =
     { nodes, ... }:
     let
@@ -202,6 +335,9 @@ pkgs.testers.runNixOSTest {
     in
     ''
     import json, shlex
+
+    # BPF tokens are of Linux 6.9 and newer
+    tokens = ${if pkgs.lib.versionAtLeast kernel.version "6.9" then "True" else "False"}
 
     def as_user(user, command):
         return f"su - {user} -c {shlex.quote(command)}"
@@ -226,7 +362,10 @@ pkgs.testers.runNixOSTest {
         machine.fail("pgrep -u alice sleep")
         history = machine.succeed(as_user("alice", "ephx history"))
         print(history)
-        assert "sudo sysctl -w net.core.rmem_max=67108864" in history
+        # sudo is no part of what ran; tee and the shell write the file themselves
+        assert "write(/proc/sys/net/core/rmem_max, 67108864)" in history
+        assert "write(/proc/sys/net/core/rmem_max, 16777216)" in history
+        assert "write(/proc/sys/net/core/rmem_max, 8388608)" in history
         assert "rollback  4 ok" in history
         verbose = machine.succeed(as_user("alice", "ephx history -v"))
         assert "rollback  sysctl -w net.core.rmem_max=" in verbose
@@ -236,17 +375,130 @@ pkgs.testers.runNixOSTest {
     with subtest("only members of the group run ephx"):
         machine.fail(as_user("eve", "ephx -c true"))
 
-    with subtest("root writes the shims the policy needs, for hosts without this module"):
-        machine.succeed("ephx shims /tmp/shims")
-        shims = machine.succeed("ls /tmp/shims").split()
-        assert shims == ["ethtool", "insmod", "ip", "modprobe", "perf", "rmmod", "sudo", "sysctl"], shims
-        machine.succeed("grep -q -- '--shim perf -- \"$@\"' /tmp/shims/perf && test -x /tmp/shims/perf")
-        machine.fail(as_user("alice", "ephx shims /tmp/alice-shims"))
-        machine.fail("test -e /tmp/alice-shims")
+    with subtest("sudo and perf are ephx in the session only, by any path"):
+        perf = machine.succeed("readlink -f $(command -v perf)").strip()
+        sudo = "/run/wrappers/bin/sudo"
+        script = f"{sudo} id -u; {perf} stat -a -e cpu-clock true 2>&1 | grep -c cpu-clock; {sudo} grep CapAmb /proc/self/status"
+        out = machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script)}")).split()
+        uid = machine.succeed("id -u alice").strip()
+        assert out[:2] == [uid, "1"] and out[3] == "0000000000001000", out
+        history = machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert "perf stat -a -e cpu-clock true" in history, history
+        # nothing of it on the host, while a session runs or after
+        machine.succeed("test -u /run/wrappers/bin/sudo && ! grep -q /run/ephx/programs /proc/self/mountinfo")
+        experiment = shlex.quote(as_user("alice", "ephx -c sleep 10"))
+        machine.succeed(f"setsid -f sh -c {experiment} >/dev/null 2>&1")
+        machine.wait_until_succeeds("test -e /run/ephx/session.json", timeout=30)
+        machine.succeed(f"! grep -q -e /run/ephx/programs -e {perf} /proc/self/mountinfo")
+        machine.fail(as_user("alice", "sudo -n true"))
+        wait_session_gone()
+
+    with subtest("NIX_REMOTE's chroot store is at /nix/store in the session, without setuid programs"):
+        hello = "/nix/store/" + "a" * 32 + "-hello/bin/hello"
+        machine.succeed(as_user("alice", f"mkdir -p ~/root{hello.rsplit('/', 1)[0]} && printf '#!/bin/sh\\necho hello\\n' > ~/root{hello} && chmod 755 ~/root{hello}"))
+        perf = machine.succeed("readlink -f $(command -v perf)").strip()
+        # the guardian resolves a relative write by the process's directory, in the session's own root
+        script = f"{hello}; findmnt -no OPTIONS /run/wrappers | grep -c nosuid; sudo id -u; {perf} stat -a -e cpu-clock true 2>&1 | grep -c cpu-clock; cd /proc/sys/net/core && echo 8388608 > rmem_max && cat rmem_max"
+        nix_remote = "local?root=%2Fhome%2Falice%2Froot"
+        out = machine.succeed(as_user("alice", f"NIX_REMOTE={shlex.quote(nix_remote)} ephx -c bash -c {shlex.quote(script)}"))
+        uid = machine.succeed("id -u alice").strip()
+        assert out.split() == ["hello", "1", uid, "1", "8388608"], out
+        assert sysctl("net.core.rmem_max") == rmem
+        history = machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert "write(/proc/sys/net/core/rmem_max, 8388608)" in history, history
+        machine.succeed("! grep -q /run/ephx/root /proc/self/mountinfo")
+        machine.fail(f"test -e {hello}")
+        # a module of the store is loaded from where it is on the host, which the user could
+        # replace, so only with `modules.any`
+        host_module = machine.succeed("modinfo -n dummy").strip()
+        module = "/nix/store/" + "b" * 32 + "-dummy/" + host_module.rsplit("/", 1)[1]
+        script = f"insmod {module} && grep -c '^dummy ' /proc/modules"
+        def load_store_module(user):
+            machine.succeed(as_user(user, f"mkdir -p ~/root{module.rsplit('/', 1)[0]}"))
+            machine.succeed(f"install -o {user} {host_module} /home/{user}/root{module}")
+            command = f"NIX_REMOTE=/home/{user}/root ephx -c bash -c {shlex.quote(script)} 2>&1"
+            status, out = machine.execute(as_user(user, command))
+            machine.fail("grep -q '^dummy ' /proc/modules")
+            return status, out
+        status, out = load_store_module("alice")
+        assert status != 0 and "is not allowed" in out, out
+        machine.succeed(f"cp {host_module} /home/alice/own.ko.xz")
+        out = machine.fail(as_user("alice", "ephx -c insmod /home/alice/own.ko.xz 2>&1"))
+        assert "could be replaced by someone but root through /home/alice;" in out, out
+        status, out = load_store_module("bob")
+        assert status == 0 and "1" in out.splitlines(), out
+        history = machine.succeed(as_user("bob", "ephx history -n 1"))
+        assert f"finit_module: insmod /home/bob/root{module}" in history, history
+        # the setuid copy of ephx, which replaces programs, runs nothing else as root, where
+        # the store could add libraries below the host's store paths
+        command = f"NIX_REMOTE={shlex.quote(nix_remote)} ephx -c /run/ephx/programs/ephx --shim insmod /etc/hostname 2>&1"
+        out = machine.fail(as_user("alice", command))
+        assert "run ephx's commands outside it" in out, out
+        # a store that isn't the caller's is refused
+        machine.succeed("mkdir -p /var/lib/other/nix/store")
+        out = machine.fail(as_user("alice", "NIX_REMOTE=/var/lib/other ephx -c true 2>&1"))
+        assert "no directory of yours" in out, out
+
+    with subtest("nix-run-remote starts a session with a program of its store"):
+        client.succeed("install -D -m 600 ${snakeOilPrivateKey} /root/.ssh/id_ecdsa")
+        machine.wait_for_open_port(22)
+        client.wait_until_succeeds("ssh alice@machine true", timeout=60)
+        before = machine.succeed("ethtool -g eth2 | grep -A4 Current")
+        def nrr(command):
+            return f"nrr --host-setuid alice@machine path:${pkgs.path}#bash -c ephx -c {command} < /dev/null"
+        rings = shlex.quote("ethtool -G eth2 rx 1024 && ethtool -g eth2 | grep -A1 Current | tail -1")
+        # without a timeout, as the driver runs those in the background, where reading the
+        # console stops nrr
+        out = client.succeed(nrr(f"sh -c {rings}"))
+        assert out.split() == ["RX:", "1024"], out
+        assert machine.succeed("ethtool -g eth2 | grep -A4 Current") == before
+        history = machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert " ok " in history.splitlines()[0] and "ETHTOOL_MSG_RINGS_SET eth2: rx 1024" in history, history
+        # a lost connection stops the session's programs, so the session ends and rolls back
+        client.succeed(nrr("sleep 600") + " > /dev/null 2>&1 &")
+        machine.wait_until_succeeds("pgrep -u alice -x sleep", timeout=120)
+        client.succeed("pkill -KILL -x nrr; pkill -KILL -x ssh")
+        machine.wait_until_fails("pgrep -u alice -x sleep", timeout=60)
+        machine.wait_until_succeeds(as_user("alice", "ephx history -n 1 | grep -v running | grep -q sleep"), timeout=30)
+
+    with subtest("a chroot store on a host without /nix is bound at /nix/store"):
+        # /nix hidden in a mount namespace of its own, where only static programs run
+        bare = "/opt/bare"
+        machine.succeed(f"install -D -m 755 ${pkgs.pkgsStatic.busybox}/bin/busybox {bare}/busybox && ln -s busybox {bare}/sh")
+        machine.succeed(f"install -o root -g ephx -m 4750 ${package}/bin/ephx {bare}/ephx")
+        policy = 'version = 1\n[groups.ephx]\nsysctl = { "net.core.rmem_max" = [4096, 268435456] }\n'
+        machine.succeed(f"printf %s {shlex.quote(policy)} > {bare}/ephx.toml")
+        busybox = "/nix/store/" + "c" * 32 + "-busybox/bin/busybox"
+        machine.succeed(as_user("alice", f"mkdir -p ~/bare{busybox.rsplit('/', 1)[0]}"))
+        machine.succeed(f"install -o alice -m 755 {bare}/busybox /home/alice/bare{busybox}")
+        script = f"{busybox} ls /nix/store; {busybox} grep -c ' /nix/store .* overlay ' /proc/self/mountinfo; echo 8388608 > /proc/sys/net/core/rmem_max && {busybox} cat /proc/sys/net/core/rmem_max"
+        bare_session = f"NIX_REMOTE=/home/alice/bare {bare}/ephx -c {busybox} sh -c {shlex.quote(script)}"
+        b = f"{bare}/busybox"
+        setup = (
+            f"{b} mkdir /tmp/bare-etc && {b} cp -L /etc/passwd /etc/group /etc/shadow {bare}/ephx.toml /tmp/bare-etc && "
+            f"{b} mount --bind /tmp/bare-etc /etc && {b} mount -t tmpfs none /nix && "
+            f"{b} su -s {bare}/sh alice -c {shlex.quote(bare_session)}"
+        )
+        out = machine.succeed(f"unshare -m {bare}/sh -c {shlex.quote(setup)}")
+        assert out.split() == ["c" * 32 + "-busybox", "0", "8388608"], out
+        assert sysctl("net.core.rmem_max") == rmem
+        assert "write(/proc/sys/net/core/rmem_max, 8388608)" in machine.succeed(as_user("alice", "ephx history -n 1"))
+
+    with subtest("a module built out of tree loads with modules.any, and is unloaded again"):
+        machine.succeed("install -o bob ${ownModule}/own.ko /home/bob/own.ko")
+        out = machine.succeed(as_user("bob", "ephx -c sh -c 'insmod ~/own.ko && grep -c \"^own \" /proc/modules'"))
+        assert out.strip() == "1", out
+        machine.fail("grep -q '^own ' /proc/modules")
+        assert "finit_module: insmod /home/bob/own.ko" in machine.succeed(as_user("bob", "ephx history -n 1"))
+        # without it, a file must be listed, also one only root could have put there, as in the
+        # sticky /tmp
+        machine.succeed("install ${ownModule}/own.ko /tmp/own.ko")
+        status, out = machine.execute(as_user("alice", "ephx -c insmod /tmp/own.ko 2>&1"))
+        assert status != 0 and "module /tmp/own.ko is not allowed" in out, out
 
     with subtest("a second user gets told who holds the machine"):
         machine.execute(as_user("alice", "ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864; sleep 300'") + " >/dev/null 2>&1 &")
-        machine.wait_until_succeeds("grep -q rmem_max /run/ephx/session.json", timeout=30)
+        machine.wait_until_succeeds("grep -q '\"new\": \"67108864\"' /run/ephx/session.json", timeout=30)
         status, out = machine.execute(as_user("bob", "ephx -c true 2>&1"))
         print(out)
         assert status == 75, status
@@ -265,7 +517,7 @@ pkgs.testers.runNixOSTest {
         experiment = as_user("alice", "ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864; sleep 3'")
         background = shlex.quote(f"{experiment} >/tmp/outside 2>&1; echo exit=$? >> /tmp/outside")
         machine.succeed(f"setsid -f sh -c {background} >/dev/null 2>&1")
-        machine.wait_until_succeeds("grep -q rmem_max /run/ephx/session.json", timeout=30)
+        machine.wait_until_succeeds("grep -q '\"new\": \"67108864\"' /run/ephx/session.json", timeout=30)
         machine.succeed(f"sysctl -w net.core.rmem_max={value}")
         wait_session_gone()
         machine.wait_until_succeeds("grep -q exit= /tmp/outside", timeout=30)
@@ -294,14 +546,13 @@ pkgs.testers.runNixOSTest {
             "sudo sysctl -p /dev/null net/../../etc/shadow",
             "sudo sysctl net/../../etc/shadow",
             "sudo sysctl -f /etc/shadow",
-            "sudo modprobe -c -C /etc/shadow",
         ]:
             status, out = machine.execute(as_user("alice", f"ephx -c bash -c {shlex.quote(command)} 2>&1"))
             assert status != 0 and "root:" not in out, out
         assert "root:" not in machine.execute(as_user("alice", "ephx --shim sysctl -- -p /dev/null net/../../etc/shadow 2>&1"))[1]
         machine.fail(as_user("alice", "ephx -c bash -c 'sudo -i'"))
         history = machine.succeed(as_user("alice", "ephx history"))
-        assert "refused   sudo ethtool -G eth1 rx 128: eth1 is protected" in history
+        assert "refused   ETHTOOL_MSG_RINGS_SET eth1: rx 128: eth1 is protected" in history
         assert "kernel.panic is not allowed" in history
 
     with subtest("attacks by a member of the group get no root and change nothing"):
@@ -318,6 +569,7 @@ pkgs.testers.runNixOSTest {
             "sudo sysctl -ep /tmp/evil.conf",
             "sudo sysctl --lo=/tmp/evil.conf",
             "sudo ethtool -d eth1 raw on file /etc/shadow",
+            "sudo modprobe -c -C /etc/shadow",
             # files read as root
             "sudo sysctl -p /tmp/shadow.conf",
             # sysctl names and paths that leave /proc/sys, or reach a file with side effects
@@ -340,7 +592,11 @@ pkgs.testers.runNixOSTest {
         ]:
             status, out = machine.execute(as_user("alice", f"ephx -c bash -c {shlex.quote(command)} 2>&1"))
             print(command, "->", status, out)
-            assert "root:" not in out and "fake perf" not in out, out
+            # alice's own perf may run, as alice, but never with capabilities
+            assert "root:" not in out, out
+            # perfmon (38) only for the policy's perf, the confined CAP_NET_ADMIN for all of the session
+            ambient = [int(line.split()[1], 16) for line in out.splitlines() if line.startswith("CapAmb")]
+            assert all(not caps & 1 << 38 for caps in ambient), out
             assert not fastopen_key or fastopen_key not in out, out
         assert sysctl("kernel.core_pattern") == core_pattern
         assert sysctl("net.ipv4.ip_forward") == ip_forward
@@ -351,7 +607,7 @@ pkgs.testers.runNixOSTest {
         experiment = shlex.quote(as_user("alice", "ephx -c bash -c 'sleep 10'"))
         machine.succeed(f"setsid -f sh -c {experiment} >/dev/null 2>&1")
         machine.wait_until_succeeds("test -e /run/ephx/session.json", timeout=30)
-        machine.fail(as_user("bob", "ephx --shim sysctl -- -w net.core.rmem_max=8192"), timeout=10)
+        machine.fail(as_user("bob", "echo 8192 | ephx --shim tee -- /proc/sys/net/core/rmem_max"), timeout=10)
         wait_session_gone()
         # control characters in a command line reach no terminal raw
         machine.execute(as_user("alice", "ephx -c bash -c " + shlex.quote("sudo sysctl -w kernel.panic\x1b[2J=1")))
@@ -396,6 +652,7 @@ pkgs.testers.runNixOSTest {
         history = machine.succeed(as_user("alice", "ephx history -v -n 4"))
         print(history)
         assert "rollback  ip link set dev lo mtu 65536: ok" in history
+        assert "RTM_NEWLINK lo: mtu 1400 promisc on" in history
         assert "eth1 is protected" in history
 
     with subtest("the session's socket grants a token and AF_XDP sockets, and stops who asked"):
@@ -403,9 +660,9 @@ pkgs.testers.runNixOSTest {
         experiment = shlex.quote(as_user("alice", "ephx -c bash -c 'sleep 20'"))
         machine.succeed(f"setsid -f sh -c {experiment} >/dev/null 2>&1")
         machine.wait_until_succeeds("test -S /run/ephx/socket", timeout=30)
-        out = machine.succeed(as_user("alice", "${ask}"))
+        status, out = machine.execute(as_user("alice", "${ask}"))
         print(out)
-        assert "token: granted" in out and "af_xdp: granted" in out
+        assert "af_xdp: granted" in out and ("token: granted" in out) == tokens and status == (not tokens), out
         # another user can't even connect, so asks cost the session nothing
         machine.fail(as_user("bob", "${ask}"))
         assert machine.succeed("stat -c '%U %a' /run/ephx/socket").strip() == "alice 600"
@@ -423,7 +680,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("test -e /run/ephx/socket")
         history = machine.succeed(as_user("alice", "ephx history -n 1"))
         print(history)
-        assert "grant     token to" in history and "grant     af_xdp to" in history
+        assert ("grant     token to" in history) == tokens and "grant     af_xdp to" in history, history
         assert "bob" not in history
         assert " ok " in history.splitlines()[0]
 
@@ -438,13 +695,42 @@ pkgs.testers.runNixOSTest {
         print(history)
         assert "(socket:[" in history and " ok " in history.splitlines()[0], history
 
+    with subtest("the session's capability and what the socket hands out reach only the policy's devices"):
+        # the protected eth1 is none of them
+        script = "${syscalls} xsk-bind lo && ! ${syscalls} xsk-bind eth1"
+        if tokens:
+            script += " && ${syscalls} xdp-link lo && ! ${syscalls} xdp-link eth1"
+        out = machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script)} 2>&1"))
+        assert "bind: Operation not permitted" in out, out
+        assert ("BPF_LINK_CREATE: Operation not permitted" in out) == tokens, out
+        # ephx traces who asks while it acts on it by pid, which a debugger's tracing prevents
+        traced = "${pkgs.strace}/bin/strace -o /dev/null ${syscalls} xsk-bind lo"
+        status, out = machine.execute(as_user("alice", f"ephx -c {traced} 2>&1"))
+        assert status != 0 and "a debugger holds that" in out, out
+        # credentials with the capability, registered as an io_uring personality, would carry it
+        # out of the session
+        machine.succeed(as_user("alice", "${syscalls} personality"))
+        status, out = machine.execute(as_user("alice", "ephx -c ${syscalls} personality 2>&1"))
+        assert status != 0 and "personality: Operation not permitted" in out, out
+        # a request on a netlink socket of another network namespace, to its lo
+        machine.succeed("ip netns add other")
+        receiving = shlex.quote(as_user("alice", "ephx -c ${foreign}"))
+        machine.succeed(f"setsid -f sh -c {receiving} >/tmp/foreign 2>&1")
+        machine.wait_until_succeeds("grep -q ephx-foreign /proc/net/unix", timeout=30)
+        machine.succeed("${sender}")
+        machine.wait_until_succeeds("grep -q 'netlink error' /tmp/foreign", timeout=30)
+        wait_session_gone()
+        assert "netlink error -1" in machine.succeed("cat /tmp/foreign")
+        assert "mtu 65536" in machine.succeed("ip netns exec other ip link show lo")
+        machine.succeed("ip netns del other")
+
     with subtest("a module loaded before is replaced for the session and put back as it was"):
         def affinity(name):
             return f"/proc/irq/$(grep -lx {name} /sys/kernel/irq/*/actions | cut -d/ -f5)/smp_affinity_list"
         def vector_affinity(dev, vector):
             irq = f"for i in $(ls /sys/class/net/{dev}/device/msi_irqs); do [ $(($(cat /sys/kernel/irq/$i/hwirq) % 2048)) = {vector} ] && echo $i; done"
             return f"/proc/irq/$({irq})/smp_affinity_list"
-        configured = f"ip -br addr show | grep -E '^(eth2|vlan7)' | grep 10.9.0.1/24 | wc -l; ip -4 -br addr show dev vlan7; ip route show dev vlan7; ethtool -g eth2 | grep -A4 Current; ethtool -k eth2 | grep generic-receive; ethtool -a eth2 | grep -E '^(RX|TX):'; ip -br link show dev eth3 | cut -c-30; cat {affinity('eth2-rx-0')} {affinity('eth2-tx-0')} {vector_affinity('eth3', 0)}"
+        configured = f"ip -br addr show | grep -E '^(eth2|vlan7)' | grep 10.9.0.1/24 | wc -l; ip -4 -br addr show dev vlan7; ip route show dev vlan7; ethtool -g eth2 | grep -A4 Current; ethtool -k eth2 | grep generic-receive; ethtool -a eth2 | grep -E '^(RX|TX):'; ip -br link show dev eth3 | cut -c-30; cat {affinity('eth2-rx-0')} {affinity('eth2-tx-0')} {vector_affinity('eth3', 0)}; cat /sys/class/net/eth2/tx_queue_len"
         machine.wait_until_succeeds("ip -4 addr show dev vlan7 | grep -q 10.9.7.1", timeout=60)
         machine.succeed(f"ethtool -G eth2 rx 512 && ethtool -K eth2 gro off && ethtool -A eth2 rx off && echo 1 > {affinity('eth2-rx-0')}")
         # pinned while it was up, so the interrupt has no name now
@@ -453,8 +739,8 @@ pkgs.testers.runNixOSTest {
         before = machine.succeed(configured)
         print(before)
         # a build of the session's own, in a file not named like the module
-        machine.succeed("cp $(modinfo -n e1000e) /home/alice/patched.ko.xz")
-        script = "sudo rmmod e1000e && test ! -e /sys/class/net/eth2 && sudo insmod ~/patched.ko.xz && sleep 3 && sudo ethtool -G eth2 rx 1024 && sudo ethtool -A eth2 tx off"
+        machine.succeed("install -D $(modinfo -n e1000e) /opt/drivers/patched.ko.xz")
+        script = "sudo rmmod e1000e && test ! -e /sys/class/net/eth2 && sudo insmod /opt/drivers/patched.ko.xz &&sleep 3 && sudo ethtool -G eth2 rx 1024 && sudo ethtool -A eth2 tx off && sudo ip link set eth2 txqueuelen 500"
         # pinned by the interrupt's name, as the hand-pinned one the swap loses
         pin = f" && sudo sh -c \"echo 1 > {affinity('eth2-tx-0')}\" && ephx status > ~/status"
         machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script + pin)}"))
@@ -481,6 +767,122 @@ pkgs.testers.runNixOSTest {
     with subtest("actions are refused even when allowed"):
         machine.fail(as_user("alice", "ephx -c bash -c 'sudo sysctl -w vm.drop_caches=3'"))
         assert "is an action" in machine.succeed(as_user("alice", "ephx history -n 1"))
+
+    with subtest("programs that make the syscalls themselves get what the commands get"):
+        machine.fail("grep -q '^dummy ' /proc/modules")
+        state = "ethtool -g eth2 | grep -A4 Current; ethtool -a eth2; grep -c '^dummy ' /proc/modules || true; cat /proc/sys/net/core/netdev_max_backlog /sys/class/net/lo/queues/rx-0/rps_cpus; ip link show lo | head -1"
+        def rollbacks(history):
+            return [line for line in history.splitlines() if line.startswith("    rollback  ")]
+        for bash, program, inside, call in [
+            ("sudo sysctl -w net.core.netdev_max_backlog=2000", "${syscalls} write /proc/sys/net/core/netdev_max_backlog 2000",
+             "test $(sysctl -n net.core.netdev_max_backlog) = 2000",
+             "write(/proc/sys/net/core/netdev_max_backlog, 2000)"),
+            # rps_cpus checks the writer's capabilities, which the guardian has
+            ("echo 1 > /sys/class/net/lo/queues/rx-0/rps_cpus", "${syscalls} write /sys/class/net/lo/queues/rx-0/rps_cpus 1",
+             "grep -q 1 /sys/class/net/lo/queues/rx-0/rps_cpus",
+             "write(/sys/class/net/lo/queues/rx-0/rps_cpus, 1)"),
+            # from a thread that isn't the process's first
+            ("sudo sysctl -w net.core.netdev_max_backlog=2000", "${syscalls} thread-write /proc/sys/net/core/netdev_max_backlog 2000",
+             "test $(sysctl -n net.core.netdev_max_backlog) = 2000",
+             "write(/proc/sys/net/core/netdev_max_backlog, 2000)"),
+            ("sudo modprobe dummy", "${syscalls} load $(modinfo -n dummy)",
+             "grep -q '^dummy ' /proc/modules",
+             "finit_module: insmod /nix/store/"),
+            ("sudo modprobe dummy && sudo rmmod dummy", "sudo modprobe dummy && ${syscalls} unload dummy",
+             "! grep -q '^dummy ' /proc/modules",
+             "delete_module: rmmod dummy"),
+        ]:
+            before = machine.succeed(state)
+            histories = []
+            for command in [bash, program]:
+                machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(command + ' && ' + inside)}"))
+                assert machine.succeed(state) == before, command
+                history = machine.succeed(as_user("alice", "ephx history -v -n 1"))
+                print(history)
+                assert " ok " in history.splitlines()[0], history
+                histories.append(history)
+            assert rollbacks(histories[0]) == rollbacks(histories[1]), histories
+            assert call in histories[1], histories[1]
+        for command in ["sudo modprobe nbd", "${syscalls} load $(modinfo -n nbd)"]:
+            status, out = machine.execute(as_user("alice", f"ephx -c bash -c {shlex.quote(command)} 2>&1"))
+            print(out)
+            assert status != 0, out
+            assert "refused" in machine.succeed(as_user("alice", "ephx history -n 1"))
+        # the shim's refusal shows in the program's stderr, then its EPERM
+        assert "not allowed" in out and "errno 1)" in out, out
+        machine.fail("grep -q '^nbd ' /proc/modules")
+        # a file the policy doesn't allow can't be opened, a value it doesn't allow not written
+        panic = sysctl("kernel.panic")
+        status, out = machine.execute(as_user("alice", "ephx -c ${syscalls} write /proc/sys/kernel/panic 1 2>&1"))
+        assert status != 0 and "open: Operation not permitted" in out, out
+        assert "refused   open(/proc/sys/kernel/panic): kernel.panic is not allowed" in machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert sysctl("kernel.panic") == panic
+        status, out = machine.execute(as_user("alice", "ephx -c bash -c 'echo 1 > /proc/sys/net/core/rmem_max' 2>&1"))
+        assert status != 0 and "write error: Operation not permitted" in out, out
+        assert "refused   write(/proc/sys/net/core/rmem_max, 1)" in machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert sysctl("net.core.rmem_max") == rmem
+        # files elsewhere are written as always
+        machine.succeed(as_user("alice", "ephx -c bash -c 'echo log > /tmp/alice-log'"))
+        assert machine.succeed("cat /tmp/alice-log").strip() == "log"
+
+    with subtest("the session's CAP_NET_ADMIN does nothing but the allowed netlink requests"):
+        ip, tc = "/run/current-system/sw/bin/ip", "/run/current-system/sw/bin/tc"
+        out = machine.succeed(as_user("alice", "ephx -c grep CapAmb /proc/self/status"))
+        assert "CapAmb:\t0000000000001000" in out, out
+        # sudo changes nothing, also not the capabilities
+        out = machine.succeed(as_user("alice", "ephx -c sudo grep CapAmb /proc/self/status"))
+        assert "CapAmb:\t0000000000001000" in out, out
+        # only the guardian puts a system call in the history
+        machine.succeed(as_user("alice", "ephx -c env EPHX_INVOKED=forged sudo sysctl -w net.core.rmem_max=8192"))
+        history = machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert "change    write(/proc/sys/net/core/rmem_max, 8192)" in history and "change    forged" not in history, history
+        before = machine.succeed("ip -j addr; ip -j link; tc -j qdisc; ethtool -k eth2")
+        for command in [
+            # a protected interface, one the policy doesn't list
+            f"{ip} link set dev eth1 mtu 1400",
+            f"{ip} link set dev eth3 mtu 1400",
+            # addresses, routes, renames, new links, queueing disciplines
+            f"{ip} addr add 10.9.9.9/32 dev lo",
+            f"{ip} route add 10.9.9.0/24 dev lo",
+            f"{ip} link set dev lo name foo",
+            f"{ip} link add evil type dummy",
+            f"{tc} qdisc add dev lo root fq",
+            # an allowed request with something more in it, or without a change mask
+            f"{ip} link set dev lo mtu 1400 address 02:00:00:00:00:01",
+            "${allflags}",
+            # a ring setting ethtool -g may not show, so not journaled
+            "/run/current-system/sw/bin/ethtool -G eth2 rx-buf-len 2048",
+            # more rx ring than the policy allows on eth2
+            "/run/current-system/sw/bin/ethtool -G eth2 rx 4096",
+            # ethtool's ioctl, also for what netlink may set: the kernel reads its arguments
+            # again after any check
+            "${syscalls} rings eth2 1024",
+            # the guardian's shim for opens, by a descriptor that isn't its filesystem
+            "bash -c 'ephx --shim open /proc/sys/net/core/netdev_max_backlog w 1 3</etc'",
+            # also as the experiment's own process, whose parent is the guardian
+            "bash -c 'exec ephx --shim open /proc/sys/net/core/netdev_max_backlog w 1 3</etc'",
+            # FEC, whose setting ephx can't read back on e1000e
+            "/run/current-system/sw/bin/ethtool --set-fec eth2 encoding rs",
+            # privileges of the capability beyond netlink
+            "${pkgs.python3}/bin/python3 -c 'import socket; socket.socket().setsockopt(socket.SOL_SOCKET, 33, 1 << 24)'",  # SO_RCVBUFFORCE
+        ]:
+            status, out = machine.execute(as_user("alice", f"ephx -c {command} 2>&1"))
+            print(command, "->", status, out)
+            refusals = ["not permitted", "PermissionError", "open is the guardian's"]
+            assert status != 0 and any(refusal in out for refusal in refusals), (command, out)
+        assert machine.succeed("ip -j addr; ip -j link; tc -j qdisc; ethtool -k eth2") == before
+        # the history says which rule refused
+        for command, reason in [
+            ("ethtool -G eth2 rx 4096", "the policy's netdev rule for eth2 doesn't allow rings rx 4096"),
+            ("ethtool --set-fec eth2 encoding rs", "ephx can't read back the FEC encoding of eth2"),
+            ("ip link set dev eth3 mtu 1400", "the policy's netdev names no rule for eth3"),
+        ]:
+            machine.execute(as_user("alice", f"ephx -c {command}"))
+            history = machine.succeed(as_user("alice", "ephx history -n 1"))
+            assert reason in history, (reason, history)
+        # the programs end with the session
+        machine.fail("test -e /sys/fs/bpf/ephx")
+        assert "CapAmb:\t0000000000000000" in machine.succeed(as_user("alice", "grep CapAmb /proc/self/status"))
 
     with subtest("changes the kernel couldn't undo are refused"):
         machine.succeed("ip link add dummy0 type dummy && ip addr add fd00::1/64 dev dummy0 && ip link set dummy0 up")
@@ -525,16 +927,23 @@ pkgs.testers.runNixOSTest {
         assert "interrupted (reboot)" in history
         assert "machine free" in machine.succeed(as_user("alice", "ephx status"))
 
+    # before the last, which replaces the policy anyway
+    with subtest("without a netdev rule, which confines what it hands out, the socket hands out nothing"):
+        policy = 'version = 1\n[groups.ephx]\nbpf_token = { cmds = ["prog_load"], progs = ["xdp"] }\n'
+        machine.succeed(f"rm /etc/ephx.toml && printf %s {shlex.quote(policy)} > /etc/ephx.toml")
+        status, out = machine.execute(as_user("alice", "ephx -c ephx check 2>&1"))
+        assert status != 0 and "needs the kernel's BPF LSM and a netdev rule" in out, out
+
     # last, as uninstalling removes the group ephx
-    with subtest("install.sh without a policy installs the default one, uninstall.sh removes ephx"):
+    with subtest("install.sh without a policy, ephx writes the default one, uninstall.sh removes ephx"):
         machine.succeed("rm /etc/ephx.toml")
-        out = machine.succeed("${package}/share/ephx/install.sh ${package}/bin/ephx 2>&1")
+        machine.succeed("${package}/share/ephx/install.sh ${package}/bin/ephx")
+        out = machine.succeed(as_user("alice", "PATH=/usr/local/bin:$PATH ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864 && sudo perf stat -a -e cpu-clock true' 2>&1"))
         assert "wrote the default policy to /etc/ephx.toml" in out, out
         assert machine.succeed("stat -c '%U:%G %a' /etc/ephx.toml").strip() == "root:root 644"
         assert "[groups.ephx]" in machine.succeed("cat /etc/ephx.toml")
-        out = machine.succeed(as_user("alice", "PATH=/usr/local/bin:$PATH ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864 && sudo perf stat -a -e cpu-clock true' 2>&1"))
-        assert "wrote the default policy" not in out, out
         assert sysctl("net.core.rmem_max") == rmem
+        assert "perf stat -a" in machine.succeed(as_user("alice", "PATH=/usr/local/bin:$PATH ephx history -n 1"))
         machine.succeed("${package}/share/ephx/uninstall.sh --purge")
         machine.fail("test -e /usr/local/bin/ephx || test -e /usr/lib/ephx || test -e /etc/ephx.toml || getent group ephx")
   '';

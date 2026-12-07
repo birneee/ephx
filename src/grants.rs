@@ -16,7 +16,7 @@ use std::{
     fs, io,
     io::Read,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
             fs::{MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -31,6 +31,7 @@ use crate::{
     config::Config,
     history::Event,
     journal::{Granted, Session},
+    lsm,
     state::State,
     sys::{self, Caller},
 };
@@ -53,17 +54,24 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest request, with room to spare
 const REQUEST_LEN: usize = 64;
 
-pub struct Grants {
+pub struct GrantSocket {
     listener: UnixListener,
     path: PathBuf,
     permissions: Permissions,
     /// The session's user, who must not be able to pin what a token creates
     caller: Caller,
+    /// Where the kernel confines what is handed out to the policy's devices: none where it
+    /// runs no BPF LSM programs, or the policy names no device
+    af_xdp: Option<lsm::AfXdp>,
 }
 
-impl Grants {
+impl GrantSocket {
     /// Opens the socket, if the policy grants the session's user anything to ask for
-    pub fn open(permissions: Permissions, caller: &Caller) -> io::Result<Option<Grants>> {
+    pub fn open(
+        permissions: Permissions,
+        caller: &Caller,
+        af_xdp: Option<lsm::AfXdp>,
+    ) -> io::Result<Option<GrantSocket>> {
         if permissions.delegate.is_empty() && !permissions.af_xdp {
             return Ok(None);
         }
@@ -76,11 +84,12 @@ impl Grants {
         // only the session's user may connect, also from a user namespace, which keeps the uid
         std::os::unix::fs::chown(&path, Some(caller.uid), Some(caller.gid))?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Ok(Some(Grants {
+        Ok(Some(GrantSocket {
             listener,
             path,
             permissions,
             caller: caller.clone(),
+            af_xdp,
         }))
     }
 
@@ -107,11 +116,12 @@ impl Grants {
         let Some(mut session) = state.session()? else {
             return Ok(());
         };
-        let comm = fs::read_to_string(format!("/proc/{}/comm", cred.pid)).unwrap_or_default();
-        let process = format!("{} {}", cred.pid, comm.trim());
+        let process = sys::describe_process(cred.pid);
         let result = self.grant(&conn, &cred, &session, &request);
         if let Ok(fd) = &result {
-            session.granted.push(granted(fd.as_fd(), &request)?);
+            session
+                .granted
+                .push(identify_handout(fd.as_fd(), &request)?);
         }
         let event = match &result {
             Ok(_) => Event::Grant {
@@ -140,34 +150,45 @@ impl Grants {
         session: &Session,
         request: &str,
     ) -> Result<OwnedFd, String> {
-        if cred.uid != session.uid {
-            return Err(format!("the session is {}'s", session.user));
-        }
-        let granted = match request {
+        let allowed = match request {
             client::TOKEN => !self.permissions.delegate.is_empty(),
             client::AF_XDP => self.permissions.af_xdp,
             _ => false,
         };
-        if !granted {
+        if !allowed {
             return Err(format!("{request:?} is not granted"));
         }
-        // the peer by its pidfd, so that no later process with its pid joins in its place
+        // AF_XDP sockets and programs of a token reach devices, which only the BPF programs
+        // confine to the policy's
+        let Some(af_xdp) = &self.af_xdp else {
+            return Err(format!(
+                "{request:?} needs the kernel's BPF LSM and a netdev rule, which confine it to the policy's devices"
+            ));
+        };
+        // the peer is moved and given its memlock limit by pid, which the kernel takes by no
+        // pidfd: traced, its pid stays its own until the end, as its parent can't reap it, and
+        // the pidfd shows that the traced process is the peer
         let pidfd = sys::peer_pidfd(conn.as_fd()).map_err(|e| format!("peer pidfd: {e}"))?;
+        let _traced = sys::trace(cred.pid).map_err(|e| {
+            format!("tracing the asking process, to keep its pid: {e}; a debugger holds that")
+        })?;
         if !sys::pidfd_is(pidfd.as_fd(), cred.pid) {
             return Err("the asking process is gone".into());
         }
         fs::write(session.cgroup.join("cgroup.procs"), cred.pid.to_string())
             .map_err(|e| format!("joining the session: {e}"))?;
-        // still the peer: a pid is reused only after its process is gone
-        if !sys::pidfd_is(pidfd.as_fd(), cred.pid) {
-            return Err("the asking process is gone".into());
-        }
         let fd = match request {
             client::TOKEN => {
                 self.check_no_pinning()?;
-                self.bpffs(conn)?
+                self.bpffs(pidfd.as_fd())?
             }
-            _ => sys::af_xdp_socket().map_err(|e| e.to_string())?,
+            _ => {
+                let socket = sys::af_xdp_socket().map_err(|e| e.to_string())?;
+                af_xdp
+                    .confine(socket.as_fd())
+                    .map_err(|e| format!("confining the AF_XDP socket: {e}"))?;
+                socket
+            }
         };
         if let Some(bytes) = self.permissions.memlock {
             sys::raise_memlock(cred.pid, bytes)
@@ -197,12 +218,11 @@ impl Grants {
         Ok(())
     }
 
-    /// A bpffs for the user namespace of the peer of `conn` with the policy's delegation
+    /// A bpffs for the user namespace of the peer `pidfd` with the policy's delegation
     /// options, mounted nowhere; the peer creates its token from it
-    fn bpffs(&self, conn: &UnixStream) -> Result<OwnedFd, String> {
-        let pidfd = sys::peer_pidfd(conn.as_fd()).map_err(|e| format!("peer pidfd: {e}"))?;
+    fn bpffs(&self, pidfd: BorrowedFd) -> Result<OwnedFd, String> {
         let namespace =
-            sys::user_namespace(pidfd.as_fd()).map_err(|e| format!("peer user namespace: {e}"))?;
+            sys::user_namespace(pidfd).map_err(|e| format!("peer user namespace: {e}"))?;
         if sys::is_own_user_namespace(namespace.as_fd()).map_err(|e| e.to_string())? {
             return Err(
                 "a token only works in a user namespace of its own, see unshare(CLONE_NEWUSER)"
@@ -219,13 +239,13 @@ impl Grants {
     }
 }
 
-impl AsFd for Grants {
+impl AsFd for GrantSocket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.listener.as_fd()
     }
 }
 
-impl Drop for Grants {
+impl Drop for GrantSocket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
@@ -315,8 +335,8 @@ fn fsopen_in(namespace: OwnedFd) -> io::Result<OwnedFd> {
 
 /// What `fd`, handed out for `request`, is: an AF_XDP socket by its inode, a bpffs as a whole,
 /// with the tokens made from it and the objects pinned in it
-fn granted(fd: BorrowedFd, request: &str) -> io::Result<Granted> {
-    let file = fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+fn identify_handout(fd: BorrowedFd, request: &str) -> io::Result<Granted> {
+    let file = fs::metadata(sys::proc_path(fd))?;
     Ok(Granted {
         dev: file.dev(),
         ino: (request != client::TOKEN).then_some(file.ino()),
@@ -345,7 +365,7 @@ pub fn sweep(granted: &[Granted], uid: u32) -> Vec<String> {
             continue;
         };
         let proc = entry.path();
-        let Some(owner) = real_uid(&proc).filter(|&owner| owner != 0) else {
+        let Ok(owner @ 1..) = sys::real_uid_of(pid) else {
             continue;
         };
         let Some(held) = held(&proc, granted, bpf_objects && owner == uid) else {
@@ -354,20 +374,13 @@ pub fn sweep(granted: &[Granted], uid: u32) -> Vec<String> {
         if sys::pidfd_kill(pidfd.as_fd()).is_err() {
             continue;
         }
-        let comm = fs::read_to_string(proc.join("comm")).unwrap_or_default();
-        killed.push(format!("{pid} {} ({held})", comm.trim()));
+        killed.push(format!("{} ({held})", sys::describe_process(pid)));
         let deadline = Instant::now() + SWEEP_TIMEOUT;
         while sys::pidfd_is(pidfd.as_fd(), pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
     killed
-}
-
-fn real_uid(proc: &Path) -> Option<u32> {
-    let status = fs::read_to_string(proc.join("status")).ok()?;
-    let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-    uids.split_whitespace().next()?.parse().ok()
 }
 
 /// What of the session's the process at `proc` holds, if anything

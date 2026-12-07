@@ -8,23 +8,7 @@ self:
 let
   cfg = config.programs.ephx;
   format = pkgs.formats.toml { };
-  ruleSets =
-    lib.attrValues (cfg.settings.groups or { }) ++ lib.attrValues (cfg.settings.users or { });
-  capsCommands = lib.concatMap (rules: lib.attrNames (rules.caps or { })) ruleSets;
-  shimNames = lib.unique (
-    lib.splitString "\n" (lib.fileContents ./src/shim/tools)
-    ++ lib.filter (command: !lib.hasInfix "/" command) capsCommands
-  );
-  shims = pkgs.runCommand "ephx-shims" { } ''
-    mkdir -p $out
-    for name in ${lib.escapeShellArgs shimNames}; do
-      printf '#!${pkgs.runtimeShell}\nexec ${config.security.wrapperDir}/ephx --shim %s -- "$@"\n' \
-        "$name" > $out/$name
-      chmod +x $out/$name
-    done
-  '';
   settings = lib.recursiveUpdate {
-    shim_dir = "${shims}";
     tools = {
       sysctl = lib.getExe' pkgs.procps "sysctl";
       ethtool = lib.getExe pkgs.ethtool;
@@ -57,6 +41,16 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.elem "bpf" config.security.lsm;
+        message = "ephx needs the BPF LSM, which security.lsm lacks";
+      }
+      {
+        assertion = (cfg.settings.version or null) == 1;
+        message = "programs.ephx.settings.version must be 1, the policy format this ephx reads, see its docs/policy.md";
+      }
+    ];
     users.groups.${cfg.group} = { };
     security.wrappers.ephx = {
       setuid = true;

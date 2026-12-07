@@ -4,9 +4,9 @@ use std::io;
 
 use crate::{
     config::Config,
-    history::{self, Event, Record, SessionRecords, now},
+    history::{self, Event, Record, SessionRecords, SessionResult, now},
     journal::Session,
-    key::quote_all,
+    key::{self, quote_all},
     state::{self, State},
     sys,
 };
@@ -77,10 +77,16 @@ pub fn status(config: &Config) -> io::Result<()> {
 }
 
 fn print_changes(session: &Session) {
-    if session.changes.is_empty() {
+    // settings journaled in case the session's programs change them, or while a shim does
+    let changes: Vec<_> = session
+        .changes
+        .iter()
+        .filter(|change| change.new != key::PENDING)
+        .collect();
+    if changes.is_empty() {
         say!("no changes");
     }
-    for change in &session.changes {
+    for change in changes {
         say!(
             "  {}\n    rollback: {}",
             change.applied(),
@@ -97,7 +103,7 @@ pub fn history(config: &Config, all: bool, verbose: bool, count: usize) -> io::R
         false => None,
     };
     let boot_id = state::boot_id();
-    let sessions = history::sessions(state.log.read()?);
+    let sessions = history::sessions(state.history.read()?);
     let mine: Vec<_> = sessions
         .iter()
         .filter(|s| all || s.user == caller.user)
@@ -120,8 +126,8 @@ fn print_session(session: &SessionRecords, boot_id: &str, running: Option<&str>,
     });
     let duration = duration.unwrap_or_else(|| {
         let last = session.records.last().map_or(start, |r| r.time);
-        match result.as_str() {
-            "running" => now(),
+        match result {
+            SessionResult::Running => now(),
             _ => last,
         }
         .saturating_sub(start)
@@ -160,12 +166,11 @@ fn print_session(session: &SessionRecords, boot_id: &str, running: Option<&str>,
 /// The failed ones of more than one rollback, and how many ended how
 fn print_rollbacks(records: &[Record]) {
     let outcomes = records.iter().filter_map(|record| match &record.event {
-        Event::Rollback { outcome, .. } => Some(outcome.as_str()),
+        Event::Rollback { outcome, .. } => Some(outcome.kind()),
         _ => None,
     });
     let mut counts: Vec<(&str, usize)> = vec![];
     for outcome in outcomes {
-        let outcome = outcome.split(':').next().unwrap_or(outcome);
         match counts.iter_mut().find(|(counted, _)| *counted == outcome) {
             Some((_, count)) => *count += 1,
             None => counts.push((outcome, 1)),
@@ -177,8 +182,7 @@ fn print_rollbacks(records: &[Record]) {
         .collect();
     say!("    rollback  {}, shown with -v", counts.join(", "));
     for record in records {
-        if matches!(&record.event, Event::Rollback { outcome, .. } if outcome.starts_with("failed"))
-        {
+        if matches!(&record.event, Event::Rollback { outcome, .. } if outcome.is_failure()) {
             print_event(&record.event);
         }
     }

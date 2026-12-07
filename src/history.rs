@@ -1,7 +1,7 @@
 //! The event log in `/var/log/ephx`, rotated by size, one JSON object per line
 
 use std::{
-    fs,
+    fmt, fs,
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config;
+use crate::{config, journal::Outcome};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Record {
@@ -61,7 +61,7 @@ pub enum Event {
     },
     Rollback {
         command: String,
-        outcome: String,
+        outcome: Outcome,
     },
     /// Processes left when the session's main process ended
     Stop {
@@ -69,10 +69,65 @@ pub enum Event {
         killed: bool,
     },
     End {
-        result: String,
+        result: SessionResult,
         duration: u64,
         events_dropped: u64,
     },
+}
+
+/// How a session ended, or what became of one without an end
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(into = "&'static str", try_from = "String")]
+pub enum SessionResult {
+    Ok,
+    Failed,
+    Crashed,
+    Running,
+    Interrupted,
+}
+
+impl SessionResult {
+    const ALL: [SessionResult; 5] = [
+        SessionResult::Ok,
+        SessionResult::Failed,
+        SessionResult::Crashed,
+        SessionResult::Running,
+        SessionResult::Interrupted,
+    ];
+
+    /// The result as the history writes and shows it
+    fn label(self) -> &'static str {
+        match self {
+            SessionResult::Ok => "ok",
+            SessionResult::Failed => "failed",
+            SessionResult::Crashed => "crashed",
+            SessionResult::Running => "running",
+            SessionResult::Interrupted => "interrupted (reboot)",
+        }
+    }
+}
+
+impl fmt::Display for SessionResult {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl From<SessionResult> for &'static str {
+    fn from(result: SessionResult) -> &'static str {
+        result.label()
+    }
+}
+
+impl TryFrom<String> for SessionResult {
+    type Error = String;
+
+    fn try_from(label: String) -> Result<SessionResult, String> {
+        let known = SessionResult::ALL
+            .into_iter()
+            .find(|result| result.label() == label);
+        known.ok_or_else(|| format!("unknown session result {label:?}"))
+    }
 }
 
 pub fn now() -> u64 {
@@ -174,23 +229,23 @@ impl SessionRecords {
     }
 
     /// The end's result, or what became of a session without one
-    pub fn result(&self, boot_id: &str, running: Option<&str>) -> String {
+    pub fn result(&self, boot_id: &str, running: Option<&str>) -> SessionResult {
         let end = self.records.iter().find_map(|r| match &r.event {
-            Event::End { result, .. } => Some(result.clone()),
+            Event::End { result, .. } => Some(*result),
             _ => None,
         });
         if let Some(result) = end {
             return result;
         }
         if running == Some(self.id.as_str()) {
-            return "running".into();
+            return SessionResult::Running;
         }
         match self.start().map(|r| &r.event) {
             Some(Event::Start {
                 boot_id: start_boot,
                 ..
-            }) if start_boot != boot_id => "interrupted (reboot)".into(),
-            _ => "crashed".into(),
+            }) if start_boot != boot_id => SessionResult::Interrupted,
+            _ => SessionResult::Crashed,
         }
     }
 }
@@ -259,6 +314,27 @@ mod tests {
     }
 
     #[test]
+    fn writes_results_as_before() {
+        let rollback = record(
+            "s",
+            Event::Rollback {
+                command: "sysctl -w a=0".into(),
+                outcome: Outcome::Failed("busy".into()),
+            },
+        );
+        let line = serde_json::to_string(&rollback).unwrap();
+        assert!(line.contains(r#""outcome":"failed: busy""#), "{line}");
+        assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), rollback);
+        let end = Event::End {
+            result: SessionResult::Crashed,
+            duration: 1,
+            events_dropped: 0,
+        };
+        let line = serde_json::to_string(&record("s", end)).unwrap();
+        assert!(line.contains(r#""result":"crashed""#), "{line}");
+    }
+
+    #[test]
     fn rotates_by_size() {
         let dir = temporary_dir("rotate");
         let log = Log::new(
@@ -298,7 +374,7 @@ mod tests {
             record(
                 "c",
                 Event::End {
-                    result: "ok".into(),
+                    result: SessionResult::Ok,
                     duration: 3,
                     events_dropped: 0,
                 },
@@ -309,9 +385,7 @@ mod tests {
             .iter()
             .map(|s| s.result("boot", Some("d")))
             .collect();
-        assert_eq!(
-            results,
-            ["interrupted (reboot)", "crashed", "ok", "running"]
-        );
+        use SessionResult::*;
+        assert_eq!(results, [Interrupted, Crashed, Ok, Running]);
     }
 }

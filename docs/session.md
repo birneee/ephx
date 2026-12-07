@@ -1,38 +1,120 @@
 # What works in a session
 
-The session's `PATH` starts with shims for `sudo`, `sysctl`, `ethtool`, `ip`, `modprobe`,
-`insmod`, `rmmod`, and every command the policy grants capabilities. A shim never runs
-your command line as root. It takes one of three paths:
+In the session, `sudo` changes nothing: `sudo X` runs `X` as you, with the capabilities the
+session gives you. A command the policy grants capabilities, like `perf`, runs as you, with
+only the policy's ambient capabilities and never as root. Both hold by any path, like
+`/usr/bin/sudo`: ephx replaces them in the session's mount namespace, which nothing outside
+the session sees.
 
-1. **A change** is split into single settings. For each one, ephx checks it against the
-   policy, reads the old value, journals both, and then makes the change itself as root. It
-   writes sysctls and files directly. For ethtool, ip and modules it runs the real tool, with
-   arguments ephx builds and an empty environment, one setting at a time
-   (`ethtool -G ens1f0 rx 4096`, `modprobe ice`). `sudo sh -c 'echo 1 > /proc/sys/…'`
-   therefore never starts a root shell: ephx extracts the value and the path, and writes
-   the file.
-2. **A read-only command**, from a fixed list of queries, runs the real tool as the user,
-   also under `sudo`: it shows what the user could see without ephx, and nothing a tool
-   reads or writes as root.
-3. **A command with capabilities**, like `perf`, runs as the user, with only the policy's
-   ambient capabilities and never as root.
+Every other tool is the real one, run as you. What it changes goes through the policy and
+the journal as the system calls it makes: writes of files below `/proc/sys`, `/sys` and
+`/proc`, like `sysctl -w`, `echo 1 > /proc/sys/…` or `| tee FILE`, and module loads and
+unloads, like `modprobe`, `insmod` and `rmmod`, see
+[below](#programs-that-make-the-system-calls-themselves). The real `ip` and `ethtool`
+change the listed interfaces, see [below](#interfaces). The same holds for any program.
 
 | Command | Supported |
 |---|---|
-| `sysctl` | `-w`, `k=v`, `-p [FILE]`, `--load=FILE`, `-q`, `-n`, `-e`. Combined flags like `-qp` count as their parts, long options only in full. Files are read with the user's permissions. Reads such as `sysctl -a` and `sysctl -n k` go to the real sysctl. |
-| `sudo` | Dispatches to the shims. Accepts `-E -H -n -S -P -A`, `-u root`, `--preserve-env`, and `-v`/`-k` alone. Refuses `-i -s -e -l` and other users. |
-| `sudo tee FILE…` | Writes to `/proc/sys/…`, `/sys/…` and `/proc/…`. An interrupt's `smp_affinity` and `smp_affinity_list` are journaled by the interrupt's name, so they are restored even if its driver gives it a new number. |
-| `sudo sh -c 'echo V > FILE'` | The same writes, as statements joined by `;` or `&&`; also with `bash` or `dash`. No expansions, pipes or other commands. |
-| `ip` | `ip link set [dev] DEV` with `mtu`, `up`/`down`, `txqueuelen`, `promisc` and `allmulticast`, in order. `down` and lowering the MTU are refused where the kernel would drop state it doesn't bring back (see [rollback.md](rollback.md)). Queries such as `ip a`, `ip -br link` and `ip route get` go to the real ip; addresses, routes and everything else are refused. |
-| `ethtool` | `-G` rings, `-L` channels, `-C` coalescing, `-K` features, `-A` pause, `--set-fec`, `--set-priv-flags` (`DEV SETTING VALUE…`). The queues' RPS and XPS settings, the interrupts' affinities and the coalescing are restored too. ice's `--show-fec` shows the encodings it supports, so ephx reads its encoding from the FEC modes it advertises; `--set-fec` works only on drivers whose encoding ephx can read back, so far ice; others show only the encodings they support, so it is refused there. Queries such as `-g`, `-k`, `-S` and `-i` go to the real ethtool. |
-| `modprobe` | Loads a module with its parameters; `-r` unloads; `-a`, `-q`, `-v`. `-n` and `--show-depends` only show. |
-| `insmod FILE [PARAMS]` | For files the policy lists |
-| `rmmod MODULE…` | Without `-f`, only modules the session loaded or the policy's `reload` lists. Modules using it, like a driver udev loaded for one of its devices, are unloaded first. |
+| `sysctl` | Its writes to `/proc/sys`, each value checked on its own; reads show what you may read. |
+| `sudo` | Runs the command as you, with the capabilities the session gave you. Accepts `-E -H -n -S -P -A`, `-u root`, `--preserve-env`, and `-v`/`-k` alone. Refuses `-i -s -e -l` and other users. |
+| `modprobe` | Loads the modules the policy names, with their dependencies, and their parameters (`name=value`); `-r` unloads. Queries such as `-n`, `-c` and `--show-depends` show what you may read. |
+| `insmod FILE [PARAMS]` | For files the policy lists that root alone can replace, the files of the modules it names, and any file with `modules.any` |
+| `rmmod MODULE…` | Without `-f`, only modules the session loaded or the policy's `modules.unload` lists. A module others use is refused as without ephx (`rmmod: ERROR: Module … is in use`); unload those first, or use `modprobe -r --remove-holders`. |
 | commands with capabilities | Commands the policy names, e.g. `perf` with `perfmon`, run as the user with those ambient capabilities |
 
-All writes of one command are checked before any is applied. Anything ephx does not
-understand is refused with a message, and the refusal is logged. A tool called by its
-absolute path bypasses the shims and fails as it would without ephx.
+Anything ephx does not understand is refused with a message, and the refusal is logged.
+
+## Programs that make the system calls themselves
+
+A tool or program, in C, Rust, Go, Python or the shell, that writes a sysctl or loads a
+module makes these system calls. ephx intercepts them with seccomp and runs a shim, as
+the user, so they go through the policy and the journal:
+
+| System call | Runs |
+|---|---|
+| `open`, `openat` or `creat` of a file below `/proc/sys`, `/sys` or `/proc` for writing | a check that the policy allows writing the file; the program gets a file through which each `write` waits for ephx, which checks the value, journals it and writes it as root, like `sysctl -w` or `sudo tee` did. Its reads show the file as you may read it. An interrupt's `smp_affinity` and `smp_affinity_list` are journaled by the interrupt's name, so they are restored even if its driver gives it a new number. Below `/proc/self` and other processes' directories, writes go to the kernel. |
+| `finit_module(fd, params, flags)` | `insmod PATH PARAMS`, with the path of the opened file. A file modprobe loads for a module the policy names, or one it depends on, is loaded as `modprobe NAME PARAMS`. Forcing flags, memfds and deleted files fail with `EPERM`. |
+| `delete_module(name, flags)` | `rmmod NAME`; forced (`O_TRUNC`) fails with `EPERM` |
+
+The call succeeds if the shim does, and fails with `EPERM` otherwise; the shim's messages
+go to the program's stderr. The history shows the call, like
+`write(/proc/sys/net/core/rmem_max, 8388608)`. Calls by root, by another user, and from
+another network namespace, where a sysctl means another one, go to the kernel. A file opened this way and passed to
+a process outside the session can't be written from there, and none can be after the
+session.
+
+Not intercepted, so failing as without ephx: `init_module` with an image in memory (see
+[design.md](design.md#syscall-emulation)).
+
+## Interfaces
+
+Where the policy's `netdev` names network devices, the session's processes have
+`CAP_NET_ADMIN`, which BPF LSM programs confine to these requests on those that aren't
+protected, as far as the device's rule allows each (see [policy.md](policy.md)):
+
+- `RTM_NEWLINK` or `RTM_SETLINK` of an existing link setting only its `mtu`, `txqlen`, and
+  the up, promisc and allmulti flags, as `ip link set` sends it; down only where that drops
+  no addresses, neighbours or routes the kernel doesn't add again, and no MTU below what
+  keeps routes' MTUs and the IPv6 configuration (see [rollback.md](rollback.md))
+- ethtool's `RINGS_SET`, `CHANNELS_SET`, `COALESCE_SET`, `PAUSE_SET`, `FEATURES_SET`,
+  `PRIVFLAGS_SET` and `FEC_SET`, as `ethtool -G/-L/-C/-A/-K/--set-priv-flags/--set-fec`
+  sends them. Channels only on interfaces
+  without an RSS table or ntuple rules they would lose, features only on those without ntuple
+  rules, which turning ntuple off drops. FEC only on drivers whose encoding
+  ephx can read back, so far ice: its `--show-fec` shows the encodings it supports, so ephx
+  reads its encoding from the FEC modes it advertises; others show only the encodings they
+  support.
+
+So the real `ip` and `ethtool`, pyroute2 or a program's own netlink change these settings
+directly. Queries go to the kernel as without ephx. Everything else the capability would
+allow, like addresses, routes, queueing disciplines, new links or `SO_RCVBUFFORCE`, fails
+with `EPERM` as without it.
+
+**Settings are changed by netlink only.** ethtool's older interface, the `SIOCETHTOOL`
+ioctl, sets nothing in a session and fails with `EPERM`, as without ephx: the kernel reads
+an ioctl's arguments again after every check, so a program's second thread could swap in a
+request ephx never saw. This needs an `ethtool` that speaks netlink, which it does since
+5.6 (2020); older ones, like Ubuntu 20.04's 5.4, and libraries that still use the ioctl
+can query but not set.
+
+The settings of these devices are journaled when the session starts and restored
+when it ends. After each request, ephx reads the interface's settings back and journals what
+changed: the history shows the request, like `RTM_NEWLINK eth2: mtu 9000` or
+`ETHTOOL_MSG_RINGS_SET eth2: rx 1024`, with the settings it changed, those it
+changed along folded as for the commands, and a refused request with the reason, like
+`eth1 is protected` or `the policy's netdev rule for eth2 doesn't allow rings rx 4096`. The queues' RPS and XPS settings, the interrupts' affinities and the
+coalescing are restored too.
+
+Nothing of this is on the path of other sockets: the programs run only for netlink sends
+and checks of the capability. ephx needs the BPF LSM (`bpf` in
+`/sys/kernel/security/lsm`, see [install.md](install.md)); without it, the session's
+processes get no capability and can't change interfaces.
+
+## Programs from a Nix store of your own
+
+Tools that run Nix programs on hosts without a Nix daemon, like `nix shell --store DIR` or
+nix-run-remote, keep the store below a directory of yours and mount it at `/nix/store` in a
+user namespace. A setuid program like ephx loses its rights there, so it runs outside, where
+the store isn't. Where `NIX_REMOTE` names such a store, as Nix reads it (`local?root=DIR` or
+the path `DIR`), the session shows its store paths at `/nix/store` too, so
+`NIX_REMOTE=local?root=DIR ephx -- /nix/store/…/bin/tool` runs the tool. `DIR/nix/store` must
+be your own directory. Other stores in `NIX_REMOTE`, like `daemon`, change nothing.
+
+As a host may have no `/nix` to mount the store on, such a session gets a root of its own,
+with the host's top-level directories and files bound in and `nix/store` added: your store
+below the host's where the host has one, or yours alone. Everything else is the host's, at
+the same paths. The host's `/nix/var` and other directories in `/nix` aren't in the session.
+
+Below a store path the host has too, the session would show the files of yours with the same
+name, like a library its programs load. So in such a session no other program runs setuid or
+with file capabilities, as with `nosuid` mounts: only ephx's `sudo` and the commands with
+capabilities work as above. They are a setuid copy of ephx, which run by its own path
+(`/run/ephx/programs/ephx`) does nothing else, so root never runs a tool there. Not yet: commands with capabilities from your store, like a
+`perf` of nixpkgs.
+
+A module from your store, like `insmod /nix/store/…-driver/driver.ko`, is loaded from where it
+is on the host, `DIR/nix/store/…`, as the history shows. As you can replace that file, this
+needs the policy's `modules.any`.
 
 ## BPF hooks and AF_XDP sockets
 
@@ -42,12 +124,18 @@ process could change the system with them without ephx knowing. A session hands 
 narrower rights instead, at `/run/ephx/socket`, to processes of the session's user:
 
 - `token`: a BPF token, with which the process may use exactly the BPF commands, program
-  types, attach types and map types the policy's `bpf` lists. The process must be in a user
-  namespace of its own, `unshare(CLONE_NEWUSER)`.
-- `af_xdp`: a new AF_XDP socket, which it binds itself
+  types, attach types and map types the policy's `bpf_token` lists. The process must be in a user
+  namespace of its own, `unshare(CLONE_NEWUSER)`. XDP programs attach only to the interfaces
+  whose `netdev` rule allows `xdp`.
+- `af_xdp`: a new AF_XDP socket, which it binds itself, only to an interface whose `netdev`
+  rule allows `af_xdp`
 
+Both only where the BPF LSM confines them, see [Interfaces](#interfaces): with the BPF LSM
+and a `netdev` rule. While a session runs, io_uring refuses its user personalities with
+`CAP_NET_ADMIN`, which a ring passed out of the session would run requests with.
 No token is handed out while the user could write to a bpffs of the host, where a BPF
-object could be pinned and outlive the session.
+object could be pinned and outlive the session. A process a debugger traces can't ask: ephx traces it
+while it moves it into the session.
 
 `ephx check` asks for both and shows what the session grants. A program uses the functions
 of `ephx::client`, or speaks the protocol itself: it sends the line `token` or `af_xdp` and
@@ -57,7 +145,7 @@ receives `ok` with the file descriptor attached, or `error: ` and a reason.
 holds it. Asking moves the process into the session, so ephx stops it when the session ends,
 and its programs, links, maps and sockets end with it. The process may therefore run outside
 the session, for example in a user namespace of a remote-execution tool, where the setuid
-`ephx` and capabilities don't work. It also gets the session's `memlock`. A process outside
+`ephx` and capabilities don't work. It also gets the session's `rlimits.memlock`. A process outside
 the session the descriptors were passed on to is killed when the session ends: any process
 but root's that holds the AF_XDP socket, the bpffs or a token made from it, and any process
 of the session's user that holds a BPF object where unprivileged BPF is off, which only such

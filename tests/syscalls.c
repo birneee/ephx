@@ -182,6 +182,27 @@ static int xsk_bind(const char *dev) {
     return fail("bind");
 }
 
+// asks for an AF_XDP socket with busy poll budget `budget`, and prints its options; the kernel
+// doesn't read the budget back, but refuses raising it above the socket's without CAP_NET_ADMIN
+static int busy_poll(const char *budget) {
+    char what[64];
+    snprintf(what, sizeof what, "af_xdp busy_poll_budget=%s", budget);
+    int xsk = ask(what);
+    if (xsk < 0)
+        return 1;
+    int prefer = 0, granted = atoi(budget), above = granted + 1;
+    socklen_t len = sizeof prefer;
+    if (getsockopt(xsk, SOL_SOCKET, SO_PREFER_BUSY_POLL, &prefer, &len) != 0)
+        return fail("getsockopt");
+    if (setsockopt(xsk, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &granted, sizeof granted) != 0)
+        return fail("setsockopt");
+    int raised = setsockopt(xsk, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &above, sizeof above);
+    if (raised == 0 || errno != EPERM)
+        return fail("raising the budget");
+    printf("budget %d prefer %d\n", granted, prefer);
+    return 0;
+}
+
 static long bpf(int cmd, union bpf_attr *attr) {
     return syscall(SYS_bpf, cmd, attr, sizeof *attr);
 }
@@ -254,10 +275,12 @@ int main(int argc, char **argv) {
         return xsk_bind(argv[2]);
     if (strcmp(command, "xdp-link") == 0 && argc == 3)
         return xdp_link(argv[2]);
+    if (strcmp(command, "busy-poll") == 0 && argc == 3)
+        return busy_poll(argv[2]);
     fprintf(stderr,
             "usage: %s load PATH [PARAMS] | unload NAME | write PATH VALUE"
             " | thread-write PATH VALUE | rings DEV RX | personality | xsk-bind DEV"
-            " | xdp-link DEV\n",
+            " | xdp-link DEV | busy-poll BUDGET\n",
             argv[0]);
     return 2;
 }

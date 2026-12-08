@@ -21,7 +21,7 @@ use crate::{
     history::{Event, SessionResult, now},
     irq,
     journal::{self, Change, Outcome, Session},
-    key::{self, Host, Key, LOADED, System},
+    key::{self, Ethtool, Host, Key, LOADED, System},
     lsm, message, namespace, netdev, protect, report,
     state::{self, State},
     sys::{self, Caller},
@@ -503,6 +503,20 @@ fn outside_changes<'a>(changes: &'a [Change], host: &mut Host) -> Vec<(&'a Chang
         .collect();
     let mut outside = journal::changed_outside(changes, host);
     outside.retain(|(change, _)| !key::is_loaded_as_user(&change.key, &loaded_by_session));
+    // the driver drops ntuple rules and resets RSS and NAPIs with its queues, as when the session
+    // replaces it or turns ntuple off: to what the rollback restores anyway
+    outside.retain(|(change, current)| {
+        let reset = matches!(
+            change.key,
+            Key::NtupleRule { .. }
+                | Key::Napi { .. }
+                | Key::Ethtool {
+                    group: Ethtool::Rss,
+                    ..
+                }
+        );
+        !(reset && journal::initial(changes, &change.key) == Some(current.as_str()))
+    });
     if irq::irqbalance_runs() {
         outside.retain(|(change, _)| !irq::is_affinity(&change.key));
     }

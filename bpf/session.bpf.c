@@ -1,12 +1,11 @@
 // Confines the CAP_NET_ADMIN a session's processes get to the netlink requests the policy
-// allows: a thread making one is marked until the call returns, and only a marked thread
-// passes a check of the capability. Netlink alone, as the kernel copies a message before
-// the hook sees it; an ioctl's arguments it reads again after any hook, so a second thread
-// could swap them. Each allowed request is reported to the
-// guardian when it returned, with the kernel's answer, and each refused one when the
-// capability was refused, so that the guardian journals what it changed. Kernel struct
-// offsets come from the loader, which reads them from the running kernel's BTF, so no kernel
-// headers are needed.
+// allows, of links, ethtool and NAPIs: a thread making one is marked until the call returns,
+// and only a marked thread passes a check of the capability. Netlink alone, as the kernel
+// copies a message before the hook sees it; an ioctl's arguments it reads again after any hook,
+// so a second thread could swap them. Each allowed request is reported to the guardian when it
+// returned, with the kernel's answer, and each refused one when the capability was refused, so
+// that the guardian journals what it changed. Kernel struct offsets come from the loader, which
+// reads them from the running kernel's BTF, so no kernel headers are needed.
 //
 // What the session's socket hands out reaches devices too, so it is confined to the policy's
 // as well: the AF_XDP sockets it created bind only where `af_xdp` allows, and the session's
@@ -38,7 +37,7 @@ static long (*bpf_ringbuf_output)(void *ringbuf, void *data, u64 size, u64 flags
 struct config {
     u64 cgroup;
     u32 skb_data, skb_len, sk_protocol, ns_level, cred_euid;
-    u32 ethtool_family;
+    u32 ethtool_family, netdev_family;
     u32 uid;       // the session's user
     u32 host_net;  // the inode number of the host's network namespace
     u32 cred_caps, cred_user_ns, sk_net, net_inum, socket_sk, sk_cookie, task_nsproxy,
@@ -77,6 +76,7 @@ char requests SEC("maps"); // hash, pid_tgid -> struct record, while the call ru
 char empty SEC("maps");    // array, one struct record of zeros, too large for the stack
 char reports SEC("maps");  // ring buffer of struct record
 char xsks SEC("maps");     // hash, cookie -> u8, of the AF_XDP sockets the session created
+char napis SEC("maps");    // hash, NAPI id -> u8, of the NAPIs whose settings may change
 
 char _license[] SEC("license") = "Dual MIT/GPL";
 
@@ -144,11 +144,17 @@ char _license[] SEC("license") = "Dual MIT/GPL";
 #define ETHTOOL_A_PRIVFLAGS_FLAGS 2
 #define ETHTOOL_A_FEC_MODES 2
 #define ETHTOOL_A_FEC_AUTO 3
+#define NETDEV_CMD_NAPI_SET 14
+#define NETDEV_A_NAPI_ID 2
+// defer-hard-irqs, gro-flush-timeout and irq-suspend-timeout
+#define NETDEV_A_NAPI_DEFER_HARD_IRQS 5
+#define NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT 7
 
 #define NLA_ALIGN(len) (((len) + 3) & ~3)
 #define LINK_ATTRIBUTES 4
 #define HEADER_ATTRIBUTES 3
 #define SETTING_ATTRIBUTES 8
+#define NAPI_ATTRIBUTES 4
 
 INLINE u16 get16(const u8 *m, u32 off) {
     return m[off & MASK] | m[(off + 1) & MASK] << 8;
@@ -323,6 +329,8 @@ INLINE int ethtool_allowed(const u8 *m, u32 len) {
     } else if (cmd == ETHTOOL_MSG_FEC_SET) {
         first = ETHTOOL_A_FEC_MODES, last = ETHTOOL_A_FEC_AUTO, needed = DEVICE_FEC;
     } else {
+        // todo: ETHTOOL_MSG_RSS_SET, once ethtool sets -X by netlink: today it uses the ioctl,
+        // which the guardian emulates
         return 0;
     }
     // the header comes first, as ethtool and libmnl send it
@@ -346,6 +354,32 @@ INLINE int ethtool_allowed(const u8 *m, u32 len) {
         off += NLA_ALIGN(alen);
     }
     return off >= len;
+}
+
+// a napi-set of the settings the session's journal holds, of a NAPI in `napis`: one an allowed
+// device had when the session started
+INLINE int napi_allowed(const u8 *m, u32 len) {
+    if (m[16] != NETDEV_CMD_NAPI_SET)
+        return 0;
+    u8 known = 0;
+    u32 off = 20;
+#pragma unroll
+    for (int i = 0; i < NAPI_ATTRIBUTES; i++) {
+        if (off + 4 > len)
+            break;
+        u16 alen = get16(m, off), kind = get16(m, off + 2) & NLA_TYPE_MASK;
+        if (alen < 4 || off + alen > len)
+            return 0;
+        // the kernel takes the last of repeated attributes
+        if (kind == NETDEV_A_NAPI_ID && alen >= 8) {
+            u32 id = get32(m, off + 4);
+            known = bpf_map_lookup_elem(&napis, &id) != 0;
+        } else if (kind < NETDEV_A_NAPI_DEFER_HARD_IRQS || kind > NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT) {
+            return 0;
+        }
+        off += NLA_ALIGN(alen);
+    }
+    return off >= len && known;
 }
 
 INLINE void report(struct record *r, u32 outcome) {
@@ -390,6 +424,8 @@ int netlink_send(u64 *ctx) {
             allowed = link_allowed(r->message, len);
         else if (protocol == NETLINK_GENERIC && kind == c->ethtool_family)
             allowed = ethtool_allowed(r->message, len);
+        else if (protocol == NETLINK_GENERIC && kind == c->netdev_family)
+            allowed = napi_allowed(r->message, len);
     }
     r->allowed = allowed;
     return 0;

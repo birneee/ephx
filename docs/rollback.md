@@ -36,7 +36,7 @@ next `ephx` call stops what is left of the session, rolls it back, and records i
   - `ip link set down` on a link with IPv6 addresses other than link-local, routes other
     than the kernel's own, or permanent neighbours; an MTU below 1280 on a link with IPv6;
     a lower MTU on a link whose routes have their own MTU
-  - `ethtool -L` on a NIC with a configured RSS table or ntuple rules
+  - `ethtool -L` on a NIC with an RSS table or ntuple rules from before the session
   - `modprobe -r` and `rmmod` of a module loaded before the session: loading it again
     would lose the configuration of its devices. The policy's `modules.unload` lifts this for
     modules whose devices the host configures itself, see "Replacing a loaded module".

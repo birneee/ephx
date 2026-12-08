@@ -147,7 +147,7 @@ pub fn raise_memlock(pid: libc::pid_t, bytes: u64) -> io::Result<()> {
 }
 
 /// Fills `buf` from address `address` of process `pid`
-fn read_memory(pid: libc::pid_t, address: u64, buf: &mut [u8]) -> io::Result<()> {
+pub fn read_memory(pid: libc::pid_t, address: u64, buf: &mut [u8]) -> io::Result<()> {
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -158,6 +158,23 @@ fn read_memory(pid: libc::pid_t, address: u64, buf: &mut [u8]) -> io::Result<()>
     };
     let len = check(unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) })?;
     match len as usize == buf.len() {
+        true => Ok(()),
+        false => Err(io::Error::from_raw_os_error(libc::EFAULT)),
+    }
+}
+
+/// Copies `data` to address `address` of process `pid`
+pub fn write_memory(pid: libc::pid_t, address: u64, data: &[u8]) -> io::Result<()> {
+    let local = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: address as *mut _,
+        iov_len: data.len(),
+    };
+    let len = check(unsafe { libc::process_vm_writev(pid, &local, 1, &remote, 1, 0) })?;
+    match len as usize == data.len() {
         true => Ok(()),
         false => Err(io::Error::from_raw_os_error(libc::EFAULT)),
     }

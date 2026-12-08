@@ -4,6 +4,7 @@
 //! them
 
 mod caps;
+mod ethtool;
 mod module;
 mod netlink;
 mod sudo;
@@ -60,15 +61,18 @@ pub enum ShimTool {
     Tee,
     /// For each request of a session's program the BPF programs reported
     Netlink,
+    /// For ethtool's ioctls that set ntuple rules and RSS
+    Ethtool,
 }
 
 impl ShimTool {
-    const ALL: [ShimTool; 5] = [
+    const ALL: [ShimTool; 6] = [
         ShimTool::Insmod,
         ShimTool::Rmmod,
         ShimTool::Open,
         ShimTool::Tee,
         ShimTool::Netlink,
+        ShimTool::Ethtool,
     ];
 
     pub fn name(self) -> &'static str {
@@ -78,6 +82,7 @@ impl ShimTool {
             ShimTool::Open => "open",
             ShimTool::Tee => "tee",
             ShimTool::Netlink => "netlink",
+            ShimTool::Ethtool => "ethtool",
         }
     }
 
@@ -198,6 +203,7 @@ impl Shim {
             ShimTool::Open => write::open(self, args),
             ShimTool::Tee => write::tee(self, args),
             ShimTool::Netlink => netlink::run(self, args),
+            ShimTool::Ethtool => ethtool::run(self, args),
         }
     }
 
@@ -409,6 +415,22 @@ impl Shim {
                 "{interface} is protected, it carries the default route, this ssh connection, or is configured so"
             )),
             false => Ok(()),
+        }
+    }
+
+    /// Refuses unless the policy's netdev rule for `dev` allows `name`, as `allows` tells
+    fn check_netdev(
+        &self,
+        dev: &str,
+        name: &str,
+        allows: fn(&config::Netdev) -> bool,
+    ) -> Result<()> {
+        match self.rules.netdev(dev) {
+            Some(netdev) if allows(netdev) => Ok(()),
+            Some(_) => refuse(format!(
+                "the policy's netdev rule for {dev} doesn't allow {name}"
+            )),
+            None => refuse(format!("the policy's netdev names no rule for {dev}")),
         }
     }
 }

@@ -35,6 +35,7 @@ the user, so they go through the policy and the journal:
 | `open`, `openat` or `creat` of a file below `/proc/sys`, `/sys` or `/proc` for writing | a check that the policy allows writing the file; the program gets a file through which each `write` waits for ephx, which checks the value, journals it and writes it as root, like `sysctl -w` or `sudo tee` did. Its reads show the file as you may read it. An interrupt's `smp_affinity` and `smp_affinity_list` are journaled by the interrupt's name, so they are restored even if its driver gives it a new number. Below `/proc/self` and other processes' directories, writes go to the kernel. |
 | `finit_module(fd, params, flags)` | `insmod PATH PARAMS`, with the path of the opened file. A file modprobe loads for a module the policy names, or one it depends on, is loaded as `modprobe NAME PARAMS`. Forcing flags, memfds and deleted files fail with `EPERM`. |
 | `delete_module(name, flags)` | `rmmod NAME`; forced (`O_TRUNC`) fails with `EPERM` |
+| `ioctl(fd, SIOCETHTOOL, …)` adding or deleting an ntuple rule, or setting RSS (`ETHTOOL_SRXCLSRLINS`, `_SRXCLSRLDEL`, `_SRSSH`, `_SRXFHINDIR`), as `ethtool -N/-U/-X` makes it | the rule or the RSS settings, checked against the device's `ntuple` or `rss` and journaled; a rule asked for at no location gets the first free one, which the program reads back. The other ethtool commands go to the kernel, see [Interfaces](#interfaces). |
 
 The call succeeds if the shim does, and fails with `EPERM` otherwise; the shim's messages
 go to the program's stderr. The history shows the call, like
@@ -60,22 +61,30 @@ protected, as far as the device's rule allows each (see [policy.md](policy.md)):
   `PRIVFLAGS_SET` and `FEC_SET`, as `ethtool -G/-L/-C/-A/-K/--set-priv-flags/--set-fec`
   sends them. Channels only on interfaces
   without an RSS table or ntuple rules they would lose, features only on those without ntuple
-  rules, which turning ntuple off drops. FEC only on drivers whose encoding
+  rules, which turning ntuple off drops; the session's own table and rules don't count, its
+  rollback restores them. FEC only on drivers whose encoding
   ephx can read back, so far ice: its `--show-fec` shows the encodings it supports, so ephx
   reads its encoding from the FEC modes it advertises; others show only the encodings they
   support.
+- the netdev family's `NAPI_SET` of `defer-hard-irqs`, `gro-flush-timeout` and
+  `irq-suspend-timeout`, as `ynl --family netdev --do napi-set` sends it, of a NAPI the
+  interface had when the session started; not of a queue added later, whose settings ephx
+  didn't journal.
 
 So the real `ip` and `ethtool`, pyroute2 or a program's own netlink change these settings
 directly. Queries go to the kernel as without ephx. Everything else the capability would
 allow, like addresses, routes, queueing disciplines, new links or `SO_RCVBUFFORCE`, fails
 with `EPERM` as without it.
 
-**Settings are changed by netlink only.** ethtool's older interface, the `SIOCETHTOOL`
-ioctl, sets nothing in a session and fails with `EPERM`, as without ephx: the kernel reads
-an ioctl's arguments again after every check, so a program's second thread could swap in a
-request ephx never saw. This needs an `ethtool` that speaks netlink, which it does since
-5.6 (2020); older ones, like Ubuntu 20.04's 5.4, and libraries that still use the ioctl
-can query but not set.
+**Settings are changed by netlink, ntuple rules and RSS also by ioctl.** ethtool's older
+interface, the `SIOCETHTOOL` ioctl, sets nothing else in a session and fails with `EPERM`,
+as without ephx: the kernel reads an ioctl's arguments again after every check, so a
+program's second thread could swap in a request ephx never saw. ntuple rules have no netlink
+request, and ethtool sets RSS by ioctl too, as 6.19 still does, so ephx emulates those
+commands from a copy of their arguments, see
+[above](#programs-that-make-the-system-calls-themselves). The rest needs an `ethtool` that
+speaks netlink, which it does since 5.6 (2020); older ones, like Ubuntu 20.04's 5.4, and
+libraries that still use the ioctl can query but not set.
 
 The settings of these devices are journaled when the session starts and restored
 when it ends. After each request, ephx reads the interface's settings back and journals what
@@ -128,7 +137,10 @@ narrower rights instead, at `/run/ephx/socket`, to processes of the session's us
   namespace of its own, `unshare(CLONE_NEWUSER)`. XDP programs attach only to the interfaces
   whose `netdev` rule allows `xdp`.
 - `af_xdp`: a new AF_XDP socket, which it binds itself, only to an interface whose `netdev`
-  rule allows `af_xdp`
+  rule allows `af_xdp`. `af_xdp busy_poll_budget=N` (N from 1 to 65535) asks for one that
+  prefers busy polling (`SO_PREFER_BUSY_POLL`) and handles up to N packets per poll
+  (`SO_BUSY_POLL_BUDGET`), options that need CAP_NET_ADMIN; `SO_BUSY_POLL` the process sets
+  itself.
 
 Both only where the BPF LSM confines them, see [Interfaces](#interfaces): with the BPF LSM
 and a `netdev` rule. While a session runs, io_uring refuses its user personalities with
@@ -138,8 +150,8 @@ object could be pinned and outlive the session. A process a debugger traces can'
 while it moves it into the session.
 
 `ephx check` asks for both and shows what the session grants. A program uses the functions
-of `ephx::client`, or speaks the protocol itself: it sends the line `token` or `af_xdp` and
-receives `ok` with the file descriptor attached, or `error: ` and a reason.
+of `ephx::client`, or speaks the protocol itself: it sends the line `token` or `af_xdp`, with
+its option, and receives `ok` with the file descriptor attached, or `error: ` and a reason.
 
 **Cleanup.** What a process attaches with its token lives only as long as a file descriptor
 holds it. Asking moves the process into the session, so ephx stops it when the session ends,

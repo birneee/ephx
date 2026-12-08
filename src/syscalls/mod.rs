@@ -3,6 +3,7 @@
 //! guardian, which emulates them by running a shim as the caller. Interfaces are the BPF LSM
 //! programs' (`crate::lsm`), which report their requests to the guardian for journaling.
 
+mod ethtool;
 mod files;
 mod filter;
 mod fuse;
@@ -12,7 +13,7 @@ mod seccomp;
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
@@ -91,8 +92,8 @@ pub struct Emulator {
 struct Emulation {
     shim: Child,
     pidfd: OwnedFd,
-    /// The guardian's end of the `open` shim's stdout
-    opened: Option<UnixStream>,
+    /// The guardian's end of the shim's stdout, for what the call returns
+    output: Option<UnixStream>,
     waiting: Waiting,
 }
 
@@ -118,6 +119,12 @@ enum Then {
     /// The file the shim sent over its stdout, installed as the lowest free descriptor
     Install {
         cloexec: bool,
+    },
+    /// 0, once the location the shim printed is written to `address` of process `pid`, the
+    /// caller, who waits for the call
+    Location {
+        pid: libc::pid_t,
+        address: u64,
     },
 }
 
@@ -338,19 +345,36 @@ impl Emulator {
                 id,
                 then: Then::Return(value),
             } => seccomp::respond(listener, id, Response::Return(value)),
+            // the shim exited, so what it sent is there
             Waiting::Call {
                 id,
                 then: Then::Install { cloexec },
             } => {
-                // the shim exited, so what it sent is there
                 let file = emulation
-                    .opened
-                    .map(|opened| sys::recv_with_fd(opened.as_fd(), &mut [0]))
+                    .output
+                    .map(|output| sys::recv_with_fd(output.as_fd(), &mut [0]))
                     .transpose()?
                     .and_then(|(_, file)| file);
                 match file {
                     Some(file) => seccomp::respond_with_fd(listener, id, file.as_fd(), cloexec),
                     None => seccomp::respond(listener, id, Response::Fail(libc::EIO)),
+                }
+            }
+            Waiting::Call {
+                id,
+                then: Then::Location { pid, address },
+            } => {
+                let mut printed = String::new();
+                if let Some(mut output) = emulation.output {
+                    output.read_to_string(&mut printed)?;
+                }
+                let written = printed
+                    .trim()
+                    .parse::<u32>()
+                    .map(|location| sys::write_memory(pid, address, &location.to_ne_bytes()));
+                match written {
+                    Ok(Ok(())) => seccomp::respond(listener, id, Response::Return(0)),
+                    _ => seccomp::respond(listener, id, Response::Fail(libc::EIO)),
                 }
             }
         }
@@ -456,6 +480,9 @@ impl Emulator {
                 modules::load(pid, args[0], args[1], args[2], nix_store)
             }
             libc::SYS_delete_module => modules::unload(pid, args[0], args[1]),
+            libc::SYS_ioctl if args[1] as u32 == libc::SIOCETHTOOL as u32 => {
+                ethtool::ioctl(pid, args[2])
+            }
             libc::SYS_openat => files::open(pid, args[0] as i32, args[1], args[2]),
             #[cfg(target_arch = "x86_64")]
             libc::SYS_open => files::open(pid, libc::AT_FDCWD, args[0], args[1]),
@@ -472,30 +499,24 @@ impl Emulator {
     /// caller gives, so that it passes the shim's session check and is stopped with the
     /// session, and with `stderr`, the calling process's, so that refusals show where they belong.
     /// The `open` shim gets the files' mount as descriptor 3 and sends the file it opened over
-    /// its stdout.
+    /// its stdout; the `ethtool` shim prints the location a rule got there.
     fn spawn(&mut self, run: ShimRun, stderr: Option<OwnedFd>, waiting: Waiting) -> io::Result<()> {
         let procs = self.cgroup.join("cgroup.procs");
         let caller = self.caller.clone();
-        let opens = matches!(
-            waiting,
-            Waiting::Call {
-                then: Then::Install { .. },
-                ..
-            }
-        );
-        let (stdout, opened, mount) = match opens {
-            true => {
+        let then = match &waiting {
+            Waiting::Call { then, .. } => Some(*then),
+            _ => None,
+        };
+        let (stdout, output) = match then {
+            Some(Then::Install { .. } | Then::Location { .. }) => {
                 let (guardian_end, shim_end) = UnixStream::pair()?;
                 guardian_end.set_nonblocking(true)?;
-                let mount = self.files.mount().as_raw_fd();
-                (
-                    Stdio::from(OwnedFd::from(shim_end)),
-                    Some(guardian_end),
-                    Some(mount),
-                )
+                (Stdio::from(OwnedFd::from(shim_end)), Some(guardian_end))
             }
-            false => (Stdio::null(), None, None),
+            _ => (Stdio::null(), None),
         };
+        let mount =
+            matches!(then, Some(Then::Install { .. })).then(|| self.files.mount().as_raw_fd());
         // the guardian's own program, which needs no setuid bit as it starts as root
         let mut shim = Command::new("/proc/self/exe");
         shim.args(["--shim", run.tool.name(), "--"])
@@ -526,7 +547,7 @@ impl Emulator {
         self.running.push(Emulation {
             shim,
             pidfd,
-            opened,
+            output,
             waiting,
         });
         Ok(())

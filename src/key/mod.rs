@@ -15,7 +15,9 @@ use crate::{config::Config, irq};
 
 mod ethtool;
 mod module;
+pub mod napi;
 mod net;
+pub mod steering;
 
 pub use ethtool::*;
 pub use module::*;
@@ -51,6 +53,14 @@ pub enum Key {
     /// `dev` is down. Until a driver requests the interrupt, the kernel has no file for its
     /// affinity, so writing takes `dev` up for a moment.
     VectorAffinity { dev: String, vector: u64 },
+    /// The ntuple rule of `dev` at `location`, as its driver shows it, or `absent`
+    NtupleRule { dev: String, location: u32 },
+    /// A setting of NAPI `id` of `dev`, one of `napi::SETTINGS`
+    Napi {
+        dev: String,
+        id: u32,
+        setting: String,
+    },
 }
 
 pub const PRESENT: &str = "present";
@@ -192,7 +202,9 @@ impl Key {
             Key::Sysctl { .. }
             | Key::File { .. }
             | Key::Module { .. }
-            | Key::IrqAffinity { .. } => &[],
+            | Key::IrqAffinity { .. }
+            | Key::NtupleRule { .. }
+            | Key::Napi { .. } => &[],
         }
     }
 
@@ -209,6 +221,17 @@ impl Key {
         match self {
             Key::Sysctl { name } => format!("sysctl -w {}", quote(&format!("{name}={value}"))),
             Key::File { path } => format!("echo {} > {}", quote(value), quote(path)),
+            Key::Ethtool {
+                dev,
+                group: Ethtool::Rss,
+                setting,
+            } if setting == "indir" => match value {
+                steering::DEFAULT => format!("ethtool -X {} default", quote(dev)),
+                table => format!(
+                    "(set the RSS indirection table of {dev} to {})",
+                    steering::runs(table)
+                ),
+            },
             Key::Ethtool {
                 dev,
                 group,
@@ -250,6 +273,10 @@ impl Key {
                 GONE => format!("(vector {vector} of {dev} is gone)"),
                 cpus => format!("(pin vector {vector} of {dev} to cpus {cpus})"),
             },
+            Key::NtupleRule { dev, location } => {
+                steering::rule_command(&quote(dev), *location, value)
+            }
+            Key::Napi { id, setting, .. } => napi::command(*id, setting, value),
         }
     }
 }
@@ -270,6 +297,9 @@ pub struct Host<'a> {
     config: &'a Config,
     /// Outputs of ethtool queries, by interface and option, until the next write
     queries: HashMap<(String, &'static str), String>,
+    /// The RSS settings and the NAPIs of interfaces, until the next write
+    rss: HashMap<String, Vec<(String, String)>>,
+    napis: HashMap<String, Vec<napi::Napi>>,
     /// While a session is rolled back, the modules that were loaded when it started
     initial_modules: Vec<String>,
 }
@@ -310,14 +340,34 @@ impl System for Host<'_> {
             Key::VectorAffinity { dev, vector } => {
                 irq::read_vector_affinity(dev, *vector).map(|affinity| canonical(&affinity))
             }
+            Key::NtupleRule { dev, location } => {
+                check_exists(dev)?;
+                let rule = steering::rule(dev, *location)?;
+                Ok(rule.map_or_else(|| steering::ABSENT.into(), |rule| steering::colons(&rule)))
+            }
+            Key::Napi { dev, id, setting } => {
+                check_exists(dev)?;
+                let napis = self
+                    .napis
+                    .entry(dev.clone())
+                    .or_insert_with(|| napi::of(dev));
+                napi::value(napis, dev, *id, setting)
+            }
         }
     }
 
     fn write(&mut self, key: &Key, value: &str) -> io::Result<()> {
         self.queries.clear();
+        self.rss.clear();
+        self.napis.clear();
         match key {
             Key::Sysctl { name } => fs::write(sysctl_path(name), value),
             Key::File { path } => fs::write(path, value),
+            Key::Ethtool {
+                dev,
+                group: Ethtool::Rss,
+                setting,
+            } => steering::set_rss(dev, setting, value),
             Key::Ethtool {
                 dev,
                 group,
@@ -360,6 +410,8 @@ impl System for Host<'_> {
                 self.run("ip", &["link", "set", "dev", dev, "down"])?;
                 written
             }
+            Key::NtupleRule { dev, location } => steering::write_rule(dev, *location, value),
+            Key::Napi { id, setting, .. } => napi::write(*id, setting, value),
         }
     }
 }
@@ -369,6 +421,8 @@ impl<'a> Host<'a> {
         Host {
             config,
             queries: HashMap::new(),
+            rss: HashMap::new(),
+            napis: HashMap::new(),
             initial_modules: vec![],
         }
     }
@@ -411,6 +465,13 @@ impl<'a> Host<'a> {
         dev: &str,
         group: Ethtool,
     ) -> io::Result<Vec<(String, String)>> {
+        if group == Ethtool::Rss {
+            if !self.rss.contains_key(dev) {
+                let settings = steering::Rss::read(dev)?.settings();
+                self.rss.insert(dev.to_owned(), settings);
+            }
+            return Ok(self.rss[dev].clone());
+        }
         if group == Ethtool::Fec && fec_readable(dev) {
             let encoding = advertised_fec_encoding(&self.run("ethtool", &[dev])?);
             return Ok(encoding
@@ -627,6 +688,24 @@ mod tests {
         };
         assert_eq!(ice.command(LOADED), "insmod /home/a/ice.ko");
         assert_eq!(ice.command(UNLOADED), "rmmod ice");
+        let rss = |setting: &str| Key::Ethtool {
+            dev: "ens1f0".into(),
+            group: Ethtool::Rss,
+            setting: setting.into(),
+        };
+        assert_eq!(
+            rss("indir").command(steering::DEFAULT),
+            "ethtool -X ens1f0 default"
+        );
+        assert_eq!(
+            rss("hfunc").command("toeplitz"),
+            "ethtool -X ens1f0 hfunc toeplitz"
+        );
+        let rule = Key::NtupleRule {
+            dev: "ens1f0".into(),
+            location: 3,
+        };
+        assert_eq!(rule.command(steering::ABSENT), "ethtool -N ens1f0 delete 3");
     }
 
     #[test]

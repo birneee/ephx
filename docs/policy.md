@@ -83,7 +83,7 @@ Numbers take a range, `[min, max]` inclusive, `true` for any value, or `false` f
   several matching patterns the one with the fewest `*` decides, as a whole. What may
   change of a device, named like the kernel's link attributes and flags and ethtool's
   netlink messages, each for the netlink requests of any program (ethtool's older ioctl
-  sets nothing, see [session.md](session.md#interfaces)):
+  sets only ntuple rules and RSS, see [session.md](session.md#interfaces)):
   - `link`: `mtu` and `txqlen`, numbers, and the flags `up`, `promisc` and `allmulti`,
     `true` or `false`. Going down and lowering the MTU are refused where the kernel would
     drop state it doesn't bring back, whatever the policy allows, see
@@ -97,7 +97,21 @@ Numbers take a range, `[min, max]` inclusive, `true` for any value, or `false` f
   - `af_xdp`: whether the AF_XDP sockets the session's socket hands out may bind to the
     device, and `xdp`: whether XDP programs the session's user loads with its BPF token may
     attach to it; `true` or `false`. The session hands out AF_XDP sockets where a rule
-    allows `af_xdp`.
+    allows `af_xdp`, also preferring busy polling with any budget, options that need
+    CAP_NET_ADMIN and end with the socket.
+  - `ntuple`: whether ntuple rules (`ethtool -N`/`-U`) may be added, not at the location of
+    one from before the session; the session deletes only its own, and the rollback deletes
+    them all. Channels and features may change while the only rules are the session's.
+  - `rss`: whether the RSS indirection table, hash key, function and input transformation
+    (`ethtool -X`) of the device's own context may change, if the table was the default at
+    the session's start; the rollback restores the default table and the rest.
+  - `napi`: whether the settings of the NAPIs the device has at the session's start
+    (netlink `napi-set`: `defer-hard-irqs`, `gro-flush-timeout`, `irq-suspend-timeout`)
+    may change, Linux 6.13 and newer; the rollback writes back what they were.
+
+  These take no limits on their values: a rule names devices that aren't protected, where
+  taking the link down or replacing the driver is already allowed, and each change is rolled
+  back.
 - **`modules`:** kernel modules. `load` names those that may be loaded, and unloaded again,
   by name, or by file for `insmod`; the modules a listed one depends on may be loaded with
   it. A file is loaded only if root alone can replace it: it and every directory above it

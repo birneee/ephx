@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use super::Request;
+use super::{Families, Request};
 
 /// A record's flags in its header: still being written, or given up
 const BUSY: u32 = 1 << 31;
@@ -71,16 +71,12 @@ pub struct Reports {
     producer: *const u8,
     page: usize,
     size: usize,
-    /// The id of ethtool's generic netlink family, for decoding its requests
-    ethtool_family: Option<u16>,
+    /// The generic netlink families whose requests it decodes
+    families: Families,
 }
 
 impl Reports {
-    pub(super) fn new(
-        map: OwnedFd,
-        size: usize,
-        ethtool_family: Option<u16>,
-    ) -> io::Result<Reports> {
+    pub(super) fn new(map: OwnedFd, size: usize, families: Families) -> io::Result<Reports> {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let fd = map.as_raw_fd();
         let mapped = |len: usize, protection: libc::c_int, offset: usize| {
@@ -113,7 +109,7 @@ impl Reports {
             producer,
             page,
             size,
-            ethtool_family,
+            families,
         })
     }
 
@@ -150,7 +146,7 @@ impl Reports {
             {
                 if reports.len() < room {
                     let message = record.message();
-                    let request = Request::decode(record.protocol, message, self.ethtool_family);
+                    let request = Request::decode(record.protocol, message, &self.families);
                     reports.push((outcome, request));
                 } else {
                     dropped += 1;

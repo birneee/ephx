@@ -15,6 +15,7 @@
 use std::{
     fs, io,
     io::Read,
+    num::NonZeroU16,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
@@ -150,10 +151,10 @@ impl GrantSocket {
         session: &Session,
         request: &str,
     ) -> Result<OwnedFd, String> {
-        let allowed = match request {
-            client::TOKEN => !self.permissions.delegate.is_empty(),
-            client::AF_XDP => self.permissions.af_xdp,
-            _ => false,
+        let parsed = Request::parse(request)?;
+        let allowed = match parsed {
+            Request::Token => !self.permissions.delegate.is_empty(),
+            Request::AfXdp { .. } => self.permissions.af_xdp,
         };
         if !allowed {
             return Err(format!("{request:?} is not granted"));
@@ -177,16 +178,21 @@ impl GrantSocket {
         }
         fs::write(session.cgroup.join("cgroup.procs"), cred.pid.to_string())
             .map_err(|e| format!("joining the session: {e}"))?;
-        let fd = match request {
-            client::TOKEN => {
+        let fd = match parsed {
+            Request::Token => {
                 self.check_no_pinning()?;
                 self.bpffs(pidfd.as_fd())?
             }
-            _ => {
+            Request::AfXdp { busy_poll_budget } => {
                 let socket = sys::af_xdp_socket().map_err(|e| e.to_string())?;
                 af_xdp
                     .confine(socket.as_fd())
                     .map_err(|e| format!("confining the AF_XDP socket: {e}"))?;
+                // the socket binds only to devices whose rule allows AF_XDP, which allows these
+                if let Some(budget) = busy_poll_budget {
+                    sys::prefer_busy_poll(socket.as_fd(), budget)
+                        .map_err(|e| format!("setting the busy poll options: {e}"))?;
+                }
                 socket
             }
         };
@@ -248,6 +254,40 @@ impl AsFd for GrantSocket {
 impl Drop for GrantSocket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// What a process asks for at the session's socket, as `client` writes it
+#[derive(Debug, PartialEq)]
+enum Request {
+    Token,
+    AfXdp { busy_poll_budget: Option<u16> },
+}
+
+impl Request {
+    fn parse(line: &str) -> Result<Request, String> {
+        let budget = |option: &str| {
+            let budget = option
+                .strip_prefix(client::BUSY_POLL_BUDGET)?
+                .strip_prefix('=')?;
+            budget.parse::<NonZeroU16>().ok()
+        };
+        match line.split_once(' ') {
+            None if line == client::TOKEN => Ok(Request::Token),
+            None if line == client::AF_XDP => Ok(Request::AfXdp {
+                busy_poll_budget: None,
+            }),
+            Some((client::AF_XDP, option)) => match budget(option) {
+                Some(budget) => Ok(Request::AfXdp {
+                    busy_poll_budget: Some(budget.get()),
+                }),
+                None => Err(format!(
+                    "{option:?}: an AF_XDP socket takes `{}=N`, N from 1 to 65535",
+                    client::BUSY_POLL_BUDGET
+                )),
+            },
+            _ => Err(format!("{line:?} is not granted")),
+        }
     }
 }
 
@@ -406,4 +446,27 @@ fn held(proc: &Path, granted: &[Granted], bpf_objects: bool) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_requests() {
+        assert_eq!(Request::parse("token"), Ok(Request::Token));
+        let af_xdp = |busy_poll_budget| Ok(Request::AfXdp { busy_poll_budget });
+        assert_eq!(Request::parse("af_xdp"), af_xdp(None));
+        assert_eq!(
+            Request::parse("af_xdp busy_poll_budget=64"),
+            af_xdp(Some(64))
+        );
+        for refused in [
+            "af_xdp busy_poll_budget=0",
+            "af_xdp busy_poll_budget=65536",
+            "bpf",
+        ] {
+            assert!(Request::parse(refused).is_err(), "{refused}");
+        }
+    }
 }

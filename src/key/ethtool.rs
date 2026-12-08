@@ -15,6 +15,8 @@ pub enum Ethtool {
     Features,
     Privflags,
     Fec,
+    /// RSS, by ethtool's ioctl: `indir`, the table, `hkey`, `hfunc` and `xfrm`
+    Rss,
 }
 
 impl Ethtool {
@@ -28,6 +30,7 @@ impl Ethtool {
             Ethtool::Features => "features",
             Ethtool::Privflags => "privflags",
             Ethtool::Fec => "fec",
+            Ethtool::Rss => "rss",
         }
     }
 
@@ -41,6 +44,7 @@ impl Ethtool {
             Ethtool::Features => "-K",
             Ethtool::Privflags => "--set-priv-flags",
             Ethtool::Fec => "--set-fec",
+            Ethtool::Rss => "-X",
         }
     }
 
@@ -54,6 +58,7 @@ impl Ethtool {
             Ethtool::Features => "-k",
             Ethtool::Privflags => "--show-priv-flags",
             Ethtool::Fec => "--show-fec",
+            Ethtool::Rss => "-x",
         }
     }
 }
@@ -161,41 +166,6 @@ pub fn steady_coalescing(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the RSS indirection table `ethtool -x` shows is the kernel's default, entry `i`
-/// pointing to queue `i % queues`
-pub fn rss_table_is_default(output: &str) -> bool {
-    let queues = output
-        .lines()
-        .find_map(|line| line.split(" with ").nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|n| n.parse::<usize>().ok());
-    let Some(queues) = queues.filter(|&q| q > 0) else {
-        return true;
-    };
-    output
-        .lines()
-        .skip_while(|line| !line.contains("indirection table"))
-        .skip(1)
-        .take_while(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-        .flat_map(|line| {
-            line.split_once(':')
-                .map_or("", |(_, e)| e)
-                .split_whitespace()
-        })
-        .enumerate()
-        .all(|(i, entry)| entry.parse::<usize>() == Ok(i % queues))
-}
-
-/// The number of rules `ethtool -n` shows, as `Total 2 rules`
-pub fn ntuple_rule_count(output: &str) -> usize {
-    output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Total "))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,25 +237,5 @@ mod tests {
                 ("tx-tcp-segmentation", "off")
             ])
         );
-    }
-
-    #[test]
-    fn counts_ntuple_rules() {
-        assert_eq!(
-            ntuple_rule_count("4 RX rings available\nTotal 2 rules\n"),
-            2
-        );
-        assert_eq!(
-            ntuple_rule_count("rxclass: Cannot get RX class rule count"),
-            0
-        );
-    }
-
-    #[test]
-    fn recognizes_default_rss_tables() {
-        let default = "RX flow hash indirection table for ens1f0 with 4 RX ring(s):\n    0:      0     1     2     3     0     1     2     3\nRSS hash key:\n6d:5a\n";
-        assert!(rss_table_is_default(default));
-        let configured = default.replace("0     1     2     3     0", "0     0     0     0     0");
-        assert!(!rss_table_is_default(&configured));
     }
 }

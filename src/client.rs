@@ -23,6 +23,9 @@ pub const SOCKET: &str = "/run/ephx/socket";
 pub const TOKEN: &str = "token";
 /// Asks for a new AF_XDP socket
 pub const AF_XDP: &str = "af_xdp";
+/// The option of `AF_XDP`, `busy_poll_budget=N`, for a socket that prefers busy polling and
+/// handles up to N packets per poll
+pub const BUSY_POLL_BUDGET: &str = "busy_poll_budget";
 
 pub const OK: &str = "ok";
 /// Prefix of a refusal, followed by the reason
@@ -62,4 +65,11 @@ pub fn token(socket: &Path) -> io::Result<OwnedFd> {
 /// A new AF_XDP socket from the session at `socket`
 pub fn af_xdp_socket(socket: &Path) -> io::Result<OwnedFd> {
     request(socket, AF_XDP)
+}
+
+/// A new AF_XDP socket from the session at `socket` that prefers busy polling
+/// (`SO_PREFER_BUSY_POLL`) and handles up to `budget` packets, at least 1, per poll
+/// (`SO_BUSY_POLL_BUDGET`), options that need CAP_NET_ADMIN; `SO_BUSY_POLL` the caller sets
+pub fn af_xdp_socket_busy_poll(socket: &Path, budget: u16) -> io::Result<OwnedFd> {
+    request(socket, &format!("{AF_XDP} {BUSY_POLL_BUDGET}={budget}"))
 }

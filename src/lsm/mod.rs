@@ -14,6 +14,8 @@ pub use interfaces::{Interface, Interfaces, Limits};
 pub use reports::{Outcome, Reports};
 pub use request::Request;
 
+use request::Families;
+
 use std::{
     fs, io,
     os::{
@@ -27,9 +29,12 @@ use btf::Btf;
 use interfaces::Allowed;
 use reports::Record;
 
-use crate::sys::{
-    self, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_UPDATE_ELEM, BPF_OBJ_PIN, BPF_PROG_LOAD,
-    BPF_RAW_TRACEPOINT_OPEN, bpf,
+use crate::{
+    key::napi,
+    sys::{
+        self, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_UPDATE_ELEM, BPF_OBJ_PIN, BPF_PROG_LOAD,
+        BPF_RAW_TRACEPOINT_OPEN, bpf,
+    },
 };
 
 /// The programs, compiled by build.rs from bpf/session.bpf.c
@@ -52,6 +57,8 @@ const BPF_LSM_MAC: u32 = 27;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 /// Of the AF_XDP sockets a session hands out
 const MAX_AF_XDP_SOCKETS: u32 = 4096;
+/// Of the NAPIs of the allowed interfaces, one per queue
+const MAX_NAPIS: u32 = 4096;
 /// Of the reports, far more than a session's requests fill before the guardian reads them
 const REPORTS_SIZE: u32 = 1 << 18;
 
@@ -92,7 +99,21 @@ impl AfXdp {
 pub fn confine(cgroup: &Path, uid: u32, interfaces: &[Interface]) -> io::Result<Confined> {
     let btf = Btf::vmlinux()?;
     let maps = Maps::create()?;
-    let ethtool_family = sys::generic_netlink_family("ethtool")?;
+    // the NAPIs of the interfaces whose rule allows `napi` as they are now, which the session's
+    // journal holds, not those of queues added later; all by their interface, for the reports
+    let napis = napi::napis(None);
+    let allows_napi = |index| interfaces.iter().any(|i| i.index == index && i.netdev.napi);
+    for napi in napis.iter().filter(|napi| allows_napi(napi.ifindex)) {
+        update(&maps.napis, &napi.id, &1u8)?;
+    }
+    let families = Families {
+        ethtool: sys::generic_netlink_family("ethtool")?,
+        netdev: sys::generic_netlink_family("netdev")?,
+        napis: napis
+            .iter()
+            .filter_map(|napi| Some((napi.id, sys::interface_name(napi.ifindex)?)))
+            .collect(),
+    };
     let config = Config {
         cgroup: fs::metadata(cgroup)?.ino(),
         skb_data: btf.offset("sk_buff", "data")?,
@@ -100,7 +121,8 @@ pub fn confine(cgroup: &Path, uid: u32, interfaces: &[Interface]) -> io::Result<
         sk_protocol: btf.offset("sock", "sk_protocol")?,
         ns_level: btf.offset("user_namespace", "level")?,
         cred_euid: btf.offset("cred", "euid")?,
-        ethtool_family: ethtool_family.unwrap_or(0) as u32,
+        ethtool_family: families.ethtool.unwrap_or(0) as u32,
+        netdev_family: families.netdev.unwrap_or(0) as u32,
         uid,
         host_net: sys::network_namespace("self")?.1 as u32,
         cred_caps: btf.offset("cred", "cap_effective")?,
@@ -124,7 +146,7 @@ pub fn confine(cgroup: &Path, uid: u32, interfaces: &[Interface]) -> io::Result<
     }
     Ok(Confined {
         interfaces: Interfaces::new(maps.devices, maps.names, interfaces)?,
-        reports: Reports::new(maps.reports, REPORTS_SIZE as usize, ethtool_family)?,
+        reports: Reports::new(maps.reports, REPORTS_SIZE as usize, families)?,
         af_xdp: AfXdp(maps.xsks),
     })
 }
@@ -147,6 +169,7 @@ struct Config {
     ns_level: u32,
     cred_euid: u32,
     ethtool_family: u32,
+    netdev_family: u32,
     uid: u32,
     host_net: u32,
     cred_caps: u32,
@@ -168,6 +191,7 @@ struct Maps<Fd = OwnedFd> {
     empty: Fd,
     reports: Fd,
     xsks: Fd,
+    napis: Fd,
 }
 
 impl<Fd> Maps<Fd> {
@@ -181,6 +205,7 @@ impl<Fd> Maps<Fd> {
             "empty" => Some(&self.empty),
             "reports" => Some(&self.reports),
             "xsks" => Some(&self.xsks),
+            "napis" => Some(&self.napis),
             _ => None,
         }
     }
@@ -197,6 +222,7 @@ impl Maps {
             empty: map(BPF_MAP_TYPE_ARRAY, 4, record, 1)?,
             reports: map(BPF_MAP_TYPE_RINGBUF, 0, 0, REPORTS_SIZE)?,
             xsks: map(BPF_MAP_TYPE_HASH, 8, 1, MAX_AF_XDP_SOCKETS)?,
+            napis: map(BPF_MAP_TYPE_HASH, 4, 1, MAX_NAPIS)?,
         })
     }
 }
@@ -406,6 +432,7 @@ mod tests {
             empty: (),
             reports: (),
             xsks: (),
+            napis: (),
         };
         for program in &programs {
             assert!(program.instructions.len().is_multiple_of(8));
@@ -419,7 +446,7 @@ mod tests {
 
     #[test]
     fn maps_match_the_programs_structs() {
-        assert_eq!(size_of::<Config>(), 72);
+        assert_eq!(size_of::<Config>(), 80);
         assert_eq!(size_of::<Record>(), 272);
         assert_eq!(size_of::<Allowed>(), 52);
     }

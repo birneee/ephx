@@ -180,6 +180,18 @@ impl From<String> for Outcome {
     }
 }
 
+/// What `key` held before the first of `changes` changed it
+pub fn initial<'a>(changes: &'a [Change], key: &Key) -> Option<&'a str> {
+    let first = changes.iter().find(|change| change.key == *key);
+    first.map(|change| change.old.as_str())
+}
+
+/// What the last of `changes` set `key` to
+pub fn latest<'a>(changes: &'a [Change], key: &Key) -> Option<&'a str> {
+    let last = changes.iter().rev().find(|change| change.key == *key);
+    last.map(|change| change.new.as_str())
+}
+
 /// The last change of every setting, in the order they were applied
 pub fn last_changes(changes: &[Change]) -> Vec<&Change> {
     let mut last_changes: Vec<&Change> = vec![];

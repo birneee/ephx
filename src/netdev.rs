@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::{
     irq,
-    key::{self, Ethtool, Host, Key, System},
+    journal::{self, Change},
+    key::{self, Ethtool, Host, Key, System, napi, steering},
     lsm,
 };
 
@@ -36,12 +37,29 @@ pub fn device_keys(host: &mut Host, dev: &str) -> io::Result<Vec<Key>> {
     Ok(keys)
 }
 
-/// The settings of `dev` a request by netlink can change: `device_keys` and the affinities of
-/// its interrupts
+/// The settings of `dev` a request by netlink can change: `device_keys`, the affinities of its
+/// interrupts, its RSS and its NAPIs'
 pub fn interface_keys(host: &mut Host, dev: &str) -> io::Result<Vec<Key>> {
     let mut keys = device_keys(host, dev)?;
     keys.extend(irq::affinity_keys(dev));
+    keys.extend(host.ethtool_keys(dev, Ethtool::Rss).unwrap_or_default());
+    keys.extend(napi::keys(dev, &napi::of(dev)));
     Ok(keys)
+}
+
+/// Whether the RSS table of `dev` was the kernel's default when the session of `changes`
+/// started, the only table ephx restores; so where it has none
+pub fn rss_was_default(host: &mut Host, dev: &str, changes: &[Change]) -> bool {
+    let indir = key::ethtool_keys(dev, Ethtool::Rss, ["indir".into()]).remove(0);
+    match journal::initial(changes, &indir) {
+        Some(table) => table == steering::DEFAULT,
+        None => !matches!(host.read(&indir), Ok(table) if table != steering::DEFAULT),
+    }
+}
+
+/// Whether the session of `changes` added the ntuple rule `key` and hasn't deleted it
+pub fn added_by_session(key: &Key, changes: &[Change]) -> bool {
+    journal::latest(changes, key).is_some_and(|rule| rule != steering::ABSENT)
 }
 
 /// The settings of the queues of `dev` that can be read, and so restored
@@ -74,8 +92,8 @@ pub fn limits(host: &mut Host, dev: &str) -> lsm::Limits {
     // where they can't be read, neither down nor another MTU
     let (down, lowest_mtu) = link_limits(host, dev).unwrap_or((false, u32::MAX));
     lsm::Limits {
-        channels: lost_with(host, dev, Ethtool::Channels).is_empty(),
-        features: lost_with(host, dev, Ethtool::Features).is_empty(),
+        channels: lost_with(host, dev, Ethtool::Channels, &[]).is_empty(),
+        features: lost_with(host, dev, Ethtool::Features, &[]).is_empty(),
         down,
         lowest_mtu,
         fec: key::fec_readable(dev),
@@ -106,20 +124,23 @@ fn link_limits(host: &mut Host, dev: &str) -> io::Result<(bool, u32)> {
 
 /// What of `dev` changing its `group` settings drops, which ephx couldn't restore: the channels
 /// lose the rules of the queues, an RSS indirection table and ntuple rules, which drivers like
-/// ice, ixgbe and mlx5 also drop when the ntuple feature is turned off
-pub fn lost_with(host: &mut Host, dev: &str, group: Ethtool) -> Vec<String> {
+/// ice, ixgbe and mlx5 also drop when the ntuple feature is turned off. Not those the session
+/// of `changes` set itself, which its rollback restores.
+pub fn lost_with(host: &mut Host, dev: &str, group: Ethtool, changes: &[Change]) -> Vec<String> {
     let mut lost = vec![];
-    if group == Ethtool::Channels
-        && host
-            .ethtool_query(dev, "-x")
-            .is_ok_and(|table| !key::rss_table_is_default(&table))
-    {
+    if group == Ethtool::Channels && !rss_was_default(host, dev, changes) {
         lost.push("RSS indirection table".into());
     }
+    let from_before = |&location: &u32| {
+        let rule = Key::NtupleRule {
+            dev: dev.into(),
+            location,
+        };
+        !added_by_session(&rule, changes)
+    };
     if matches!(group, Ethtool::Channels | Ethtool::Features)
-        && host
-            .ethtool_query(dev, "-n")
-            .is_ok_and(|rules| key::ntuple_rule_count(&rules) > 0)
+        && steering::rule_locations(dev)
+            .is_ok_and(|(locations, _)| locations.iter().any(from_before))
     {
         lost.push("ntuple rules".into());
     }

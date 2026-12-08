@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     mem::zeroed,
     net::IpAddr,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     ptr,
 };
 
@@ -83,45 +83,85 @@ pub fn netlink_attributes(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {
     attributes
 }
 
-/// The id of the generic netlink family `name`, from the kernel's controller
+/// The id of the generic netlink family `name`, from the kernel's controller; none where the
+/// kernel has no such family
 pub fn generic_netlink_family(name: &str) -> io::Result<Option<u16>> {
     const GENL_ID_CTRL: u16 = 0x10;
-    const NLM_F_REQUEST: u16 = 1;
     const CTRL_CMD_GETFAMILY: u8 = 3;
     const CTRL_ATTR_FAMILY_ID: u16 = 1;
     const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+    let name = c_string(name)?;
+    let attribute = (CTRL_ATTR_FAMILY_NAME, name.as_bytes_with_nul());
+    let replies = match generic_netlink(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, false, &[attribute]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        replies => replies?,
+    };
+    let id = replies.iter().find_map(|reply| {
+        netlink_attributes(reply)
+            .into_iter()
+            .find_map(|(kind, value)| match (kind, value) {
+                (CTRL_ATTR_FAMILY_ID, &[i0, i1, ..]) => Some(u16::from_ne_bytes([i0, i1])),
+                _ => None,
+            })
+    });
+    Ok(id)
+}
+
+/// The command `command` of the generic netlink family `family` with `attributes`, or a dump
+/// of it: the attributes of each answer, after its headers; the kernel's error as an error
+pub fn generic_netlink(
+    family: u16,
+    command: u8,
+    dump: bool,
+    attributes: &[(u16, &[u8])],
+) -> io::Result<Vec<Vec<u8>>> {
+    const NLM_F_REQUEST: u16 = 1;
+    const NLM_F_ACK: u16 = 4;
+    const NLM_F_DUMP: u16 = 0x300;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
     let flags = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
     let socket = owned(unsafe { libc::socket(libc::AF_NETLINK, flags, libc::NETLINK_GENERIC) })?;
     let mut socket = File::from(socket);
-    let name = c_string(name)?;
-    let name = name.as_bytes_with_nul();
-    let attribute = 4 + name.len();
-    let len = 16 + 4 + attribute.next_multiple_of(4);
-    let mut request = Vec::with_capacity(len);
-    request.extend((len as u32).to_ne_bytes());
-    request.extend(GENL_ID_CTRL.to_ne_bytes());
-    request.extend(NLM_F_REQUEST.to_ne_bytes());
-    request.extend([0u8; 8]);
-    request.extend([CTRL_CMD_GETFAMILY, 1, 0, 0]);
-    request.extend((attribute as u16).to_ne_bytes());
-    request.extend(CTRL_ATTR_FAMILY_NAME.to_ne_bytes());
-    request.extend(name);
-    request.resize(len, 0);
-    socket.write_all(&request)?;
-    let mut reply = vec![0u8; 8192];
-    let len = socket.read(&mut reply)?;
-    let reply = &reply[..len];
-    if reply.len() < 20 || u16::from_ne_bytes([reply[4], reply[5]]) != GENL_ID_CTRL {
-        return Ok(None);
+    let mut payload = vec![command, 1, 0, 0];
+    for (kind, value) in attributes {
+        payload.extend(((4 + value.len()) as u16).to_ne_bytes());
+        payload.extend(kind.to_ne_bytes());
+        payload.extend(*value);
+        payload.resize(payload.len().next_multiple_of(4), 0);
     }
-    // the attributes after the netlink and generic netlink headers
-    let id = netlink_attributes(&reply[20..])
-        .into_iter()
-        .find_map(|(kind, value)| match (kind, value) {
-            (CTRL_ATTR_FAMILY_ID, &[i0, i1, ..]) => Some(u16::from_ne_bytes([i0, i1])),
-            _ => None,
-        });
-    Ok(id)
+    let flags = NLM_F_REQUEST | NLM_F_ACK | if dump { NLM_F_DUMP } else { 0 };
+    let mut request = ((16 + payload.len()) as u32).to_ne_bytes().to_vec();
+    request.extend(family.to_ne_bytes());
+    request.extend(flags.to_ne_bytes());
+    request.extend([0u8; 8]);
+    request.extend(payload);
+    socket.write_all(&request)?;
+    let mut answers = vec![];
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let len = socket.read(&mut buffer)?;
+        let mut messages = &buffer[..len];
+        while messages.len() >= 16 {
+            let size = (u32::from_ne_bytes(messages[..4].try_into().unwrap()) as usize)
+                .clamp(16, messages.len());
+            let message = &messages[..size];
+            match u16::from_ne_bytes([message[4], message[5]]) {
+                NLMSG_DONE => return Ok(answers),
+                NLMSG_ERROR => {
+                    let error = message
+                        .get(16..20)
+                        .map_or(0, |e| i32::from_ne_bytes(e.try_into().unwrap()));
+                    return match error {
+                        0 => Ok(answers),
+                        error => Err(io::Error::from_raw_os_error(-error)),
+                    };
+                }
+                _ => answers.push(message.get(20..).unwrap_or_default().to_vec()),
+            }
+            messages = &messages[size.next_multiple_of(4).min(messages.len())..];
+        }
+    }
 }
 
 /// A non-blocking rtnetlink socket that receives the events of links: new, changed, renamed
@@ -167,6 +207,24 @@ pub fn drain(socket: BorrowedFd) -> io::Result<()> {
     }
 }
 
+/// ethtool's ioctl on interface `dev`: `command`, a struct starting with its `ETHTOOL_*` number,
+/// which the kernel may write results into
+pub fn ethtool(dev: &str, command: &mut [u8]) -> io::Result<()> {
+    let socket =
+        owned(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+    // SAFETY: plain data
+    let mut request: libc::ifreq = unsafe { zeroed() };
+    if dev.len() >= request.ifr_name.len() {
+        return Err(io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    for (to, from) in request.ifr_name.iter_mut().zip(dev.bytes()) {
+        *to = from as libc::c_char;
+    }
+    request.ifr_ifru.ifru_data = command.as_mut_ptr().cast();
+    let address = (&raw mut request) as libc::c_ulong;
+    super::ioctl(socket.as_fd(), libc::SIOCETHTOOL as libc::Ioctl, address).map(drop)
+}
+
 pub fn af_xdp_socket() -> io::Result<OwnedFd> {
     owned(unsafe { libc::socket(AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) })
 }
@@ -184,6 +242,24 @@ fn socket_option<T>(socket: BorrowedFd, option: libc::c_int, mut value: T) -> io
         )
     })?;
     Ok(value)
+}
+
+fn set_socket_option(
+    socket: BorrowedFd,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    let len = size_of::<libc::c_int>() as libc::socklen_t;
+    let value = (&raw const value).cast();
+    check(unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, value, len) })
+        .map(drop)
+}
+
+/// Lets busy polling on `socket` handle up to `budget` packets per poll, and prefer it over
+/// the device's interrupts; both need CAP_NET_ADMIN, and end with the socket
+pub fn prefer_busy_poll(socket: BorrowedFd, budget: u16) -> io::Result<()> {
+    set_socket_option(socket, libc::SO_PREFER_BUSY_POLL, 1)?;
+    set_socket_option(socket, libc::SO_BUSY_POLL_BUDGET, budget.into())
 }
 
 /// The cookie of `socket`, which the kernel keeps for it until it is closed

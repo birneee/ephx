@@ -27,8 +27,8 @@ const NEXT: &str = "";
 
 use Step::*;
 
-/// Hands the emulated system calls to the listener and allows all others: module loading, and
-/// opening a file for writing, which may be one below /proc or /sys. Only
+/// Hands the emulated system calls to the listener and allows all others: module loading,
+/// opening a file for writing, which may be one below /proc or /sys, and ethtool's ioctl. Only
 /// these calls, rare where a benchmark measures, depend on their arguments; every other call is
 /// decided by its number, which the kernel caches, so the program never runs for it. Another
 /// architecture's calls, like i386's, are allowed: the kernel still refuses the caller what it
@@ -40,6 +40,7 @@ pub fn program() -> Vec<libc::sock_filter> {
         Jump(libc::BPF_JEQ, AUDIT_ARCH, NEXT, "allow"),
         Load(NR),
         Jump(libc::BPF_JEQ, nr(libc::SYS_openat), "openat", NEXT),
+        Jump(libc::BPF_JEQ, nr(libc::SYS_ioctl), "ioctl", NEXT),
         Jump(libc::BPF_JEQ, nr(libc::SYS_finit_module), "notify", NEXT),
         Jump(libc::BPF_JEQ, nr(libc::SYS_delete_module), "notify", NEXT),
     ];
@@ -54,6 +55,9 @@ pub fn program() -> Vec<libc::sock_filter> {
         Label("openat"),
         Load(arg(2)),
         Jump(libc::BPF_JSET, libc::O_ACCMODE as u32, "notify", "allow"),
+        Label("ioctl"),
+        Load(arg(1)),
+        Jump(libc::BPF_JEQ, libc::SIOCETHTOOL as u32, "notify", "allow"),
     ]);
     #[cfg(target_arch = "x86_64")]
     steps.extend([
@@ -152,8 +156,9 @@ mod tests {
         let cases = [
             (libc::SYS_finit_module, [0, 0, 0], notify),
             (libc::SYS_delete_module, [0, 0, 0], notify),
-            // an ioctl is never emulated: ethtool's, to set something, the kernel refuses
-            (libc::SYS_ioctl, [3, 0x8946, 0], allow),
+            // ethtool's ioctl, SIOCETHTOOL, alone, not another like FIONREAD
+            (libc::SYS_ioctl, [3, 0x8946, 0], notify),
+            (libc::SYS_ioctl, [3, 0x541b, 0], allow),
             (libc::SYS_openat, [0, 0, libc::O_RDONLY as u64], allow),
             (libc::SYS_openat, [0, 0, write_only], notify),
             (libc::SYS_openat, [0, 0, libc::O_RDWR as u64], notify),
@@ -182,7 +187,6 @@ mod tests {
             libc::SYS_epoll_pwait,
             libc::SYS_futex,
             libc::SYS_io_uring_enter,
-            libc::SYS_ioctl,
         ];
         let arguments = [[0; 3], [3, 0x8946, 1], [1000, 16, 3], [u64::MAX; 3]];
         for nr in hot {

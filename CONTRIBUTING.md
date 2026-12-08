@@ -33,7 +33,7 @@ is no, ephx refuses it.
      they exist (`ip::lost_state`)
    - drivers recreate queues and interrupts for ethtool changes, so the queues' settings
      and the interrupts' affinities (by name, `Key::IrqAffinity`) are observed, and `-L`
-     is refused where RSS tables or ntuple rules exist
+     is refused where RSS tables or ntuple rules from before the session exist
    - reloading a module loses its devices' configuration, so only modules the session
      loaded may be unloaded, or those of the policy's `modules.unload`, whose interfaces' settings
      are journaled (`module::lost_with`) and whose addresses, routes and stacked devices the
@@ -155,9 +155,10 @@ Programs that make a system call themselves get it emulated by a shim (`src/sysc
    copy. Never continue to the kernel because of argument contents for anything the policy
    decides: another thread can change them after the check. Continuing for queries the
    kernel allows the caller itself is fine.
-3. Emulate it by mapping it to the arguments of an existing shim, never by changing the
-   system in the guardian: the shim checks the policy and journals as for the command. The
-   guardian never waits, for a shim or for its own FUSE filesystem.
+3. Emulate it by mapping it to the arguments of a shim (`ShimTool`), never by changing the
+   system in the guardian: the shim checks the policy and journals as for the command, by
+   the keys the call sets. The guardian never waits, for a shim or for its own FUSE
+   filesystem.
 4. Add a case to the subtest "programs that make the syscalls themselves get what the
    commands get", with the call in `tests/syscalls.c` next to the bash command: both must
    leave the same rollback in the history.

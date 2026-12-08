@@ -81,6 +81,53 @@ let
     print("netlink error", error, "Operation not permitted" if error == -1 else "")
     sys.exit(error != 0)
   '';
+  # SETTING of the first NAPI of DEV, by the netdev family's napi-get; with VALUE, sets it by
+  # napi-set, as `ynl --family netdev --do napi-set` does
+  napi = pkgs.writeScript "napi" ''
+    #!${pkgs.python3}/bin/python3
+    import socket, struct, sys
+    netlink = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+    def attribute(kind, value):
+        data = struct.pack("HH", 4 + len(value), kind) + value
+        return data + bytes(-len(data) % 4)
+    def send(family, cmd, attributes, flags):
+        payload = struct.pack("BBH", cmd, 1, 0) + attributes
+        netlink.send(struct.pack("IHHII", 16 + len(payload), family, flags, 1, 0) + payload)
+    def messages():
+        while True:
+            data = netlink.recv(65536)
+            while data:
+                length, kind = struct.unpack("IH", data[:6])
+                yield kind, data[16:length]
+                data = data[(length + 3) & ~3:]
+    def attributes(payload):
+        found, payload = {}, payload[4:]
+        while len(payload) >= 4:
+            length, kind = struct.unpack("HH", payload[:4])
+            found[kind & 0x3fff] = payload[4:length]
+            payload = payload[(length + 3) & ~3:]
+        return found
+    def number(value):
+        return struct.unpack("I" if len(value) == 4 else "Q", value)[0]
+    send(0x10, 3, attribute(2, b"netdev\0"), 0x1)
+    family = struct.unpack("H", attributes(next(messages())[1])[1][:2])[0]
+    dev, setting = sys.argv[1], {"defer-hard-irqs": 5, "gro-flush-timeout": 6, "irq-suspend-timeout": 7}[sys.argv[2]]
+    send(family, 11, attribute(1, struct.pack("I", socket.if_nametoindex(dev))), 0x301)
+    first = None
+    for kind, payload in messages():
+        if kind in (2, 3):
+            break
+        first = first or attributes(payload)
+    id = number(first[2])
+    if len(sys.argv) == 3:
+        print(number(first[setting]))
+        sys.exit(0)
+    value = struct.pack("I" if setting == 5 else "Q", int(sys.argv[3]))
+    send(family, 14, attribute(2, struct.pack("I", id)) + attribute(setting, value), 0x1 | 0x4)
+    error = struct.unpack("i", next(messages())[1][:4])[0]
+    print("napi", id, "netlink error", error, "Operation not permitted" if error == -1 else "")
+    sys.exit(error != 0)
+  '';
   # in the session: takes a netlink socket of another network namespace, and sets the MTU of
   # its lo, whose index and name are those of an allowed device of the host
   foreign = pkgs.writeScript "foreign" ''
@@ -223,6 +270,9 @@ pkgs.testers.runNixOSTest {
                   fec = true;
                   af_xdp = true;
                   xdp = true;
+                  ntuple = true;
+                  rss = true;
+                  napi = true;
                 };
               in
               {
@@ -230,6 +280,7 @@ pkgs.testers.runNixOSTest {
                 eth1 = everything;
                 lo = everything;
                 "dummy*" = everything;
+                rss0 = everything;
                 # rx rings only up to 2048, which e1000e would take up to 4096
                 eth2 = everything // {
                   rings = {
@@ -279,7 +330,14 @@ pkgs.testers.runNixOSTest {
         "-device e1000e,netdev=reloaded"
         "-netdev user,id=unconfigured"
         "-device e1000e,netdev=unconfigured"
+        # where the test plugs in a NIC with RSS, as q35's root bus takes none
+        "-device pcie-root-port,id=port9,chassis=9"
       ];
+      # a NIC with RSS the test plugs in later, so that the others keep their names
+      systemd.network.links."10-rss0" = {
+        matchConfig.MACAddress = "52:54:00:12:35:99";
+        linkConfig.Name = "rss0";
+      };
       # networkd configures the NICs of the test, nothing else
       networking.useDHCP = false;
       systemd.network = {
@@ -338,6 +396,8 @@ pkgs.testers.runNixOSTest {
 
     # BPF tokens are of Linux 6.9 and newer
     tokens = ${if pkgs.lib.versionAtLeast kernel.version "6.9" then "True" else "False"}
+    # napi-set's settings are of Linux 6.13 and newer
+    napis = ${if pkgs.lib.versionAtLeast kernel.version "6.13" then "True" else "False"}
 
     def as_user(user, command):
         return f"su - {user} -c {shlex.quote(command)}"
@@ -703,6 +763,10 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script)} 2>&1"))
         assert "bind: Operation not permitted" in out, out
         assert ("BPF_LINK_CREATE: Operation not permitted" in out) == tokens, out
+        # busy poll options, which need CAP_NET_ADMIN, set by the guardian on the socket it hands out
+        script = "${syscalls} busy-poll 64 && ! ${syscalls} busy-poll 70000"
+        out = machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script)} 2>&1"))
+        assert "budget 64 prefer 1" in out and "N from 1 to 65535" in out, out
         # ephx traces who asks while it acts on it by pid, which a debugger's tracing prevents
         traced = "${pkgs.strace}/bin/strace -o /dev/null ${syscalls} xsk-bind lo"
         status, out = machine.execute(as_user("alice", f"ephx -c {traced} 2>&1"))
@@ -825,6 +889,29 @@ pkgs.testers.runNixOSTest {
         machine.succeed(as_user("alice", "ephx -c bash -c 'echo log > /tmp/alice-log'"))
         assert machine.succeed("cat /tmp/alice-log").strip() == "log"
 
+    # virtio-net has RSS, no device of the VM ntuple rules: the hardware check covers adding them
+    with subtest("RSS set by ethtool's ioctl is rolled back, and only the session's ntuple rules deleted"):
+        machine.send_monitor_command("netdev_add user,id=rss")
+        machine.send_monitor_command("device_add virtio-net-pci,id=rss0,bus=port9,netdev=rss,mac=52:54:00:12:35:99,rss=on")
+        machine.wait_until_succeeds("ip link show rss0", timeout=30)
+        rss_key = "ethtool -x rss0 | grep -A1 'RSS hash key' | tail -1"
+        before = machine.succeed(rss_key).strip()
+        changed = ":".join(["5a"] * len(before.split(":")))
+        # ethtool sets RSS by ioctl, also 7.2
+        script = f"sudo ethtool -X rss0 hkey {changed} && test $({rss_key}) = {changed}"
+        machine.succeed(as_user("alice", f"ephx -c bash -c {shlex.quote(script)}"))
+        assert machine.succeed(rss_key).strip() == before
+        history = machine.succeed(as_user("alice", "ephx history -v -n 1"))
+        assert " ok " in history.splitlines()[0] and f"ioctl(SIOCETHTOOL, ETHTOOL_SRSSH) rss0: hkey {changed}" in history, history
+        assert f"rollback  ethtool -X rss0 hkey {before}: ok" in history, history
+        status, out = machine.execute(as_user("alice", "ephx -c sudo ethtool -N rss0 delete 3 2>&1"))
+        assert status != 0, out
+        history = machine.succeed(as_user("alice", "ephx history -n 1"))
+        assert "ioctl(SIOCETHTOOL, ETHTOOL_SRXCLSRLDEL) rss0: delete 3: the session didn't add" in history, history
+        # unplugged, so that it can't take another NIC's name at the reboot
+        machine.send_monitor_command("device_del rss0")
+        machine.wait_until_fails("ip link show rss0")
+
     with subtest("the session's CAP_NET_ADMIN does nothing but the allowed netlink requests"):
         ip, tc = "/run/current-system/sw/bin/ip", "/run/current-system/sw/bin/tc"
         out = machine.succeed(as_user("alice", "ephx -c grep CapAmb /proc/self/status"))
@@ -880,6 +967,20 @@ pkgs.testers.runNixOSTest {
             machine.execute(as_user("alice", f"ephx -c {command}"))
             history = machine.succeed(as_user("alice", "ephx history -n 1"))
             assert reason in history, (reason, history)
+        if napis:
+            # a NAPI of an allowed interface, journaled and rolled back; not of a protected one
+            before = machine.succeed("${napi} eth2 gro-flush-timeout").strip()
+            out = machine.succeed(as_user("alice", "ephx -c sh -c '${napi} eth2 gro-flush-timeout 20000 && ${napi} eth2 gro-flush-timeout'"))
+            assert out.split()[-1] == "20000", out
+            napi_id = out.split()[1]
+            history = machine.succeed(as_user("alice", "ephx history -v -n 1"))
+            assert f"NETDEV_CMD_NAPI_SET eth2: napi {napi_id} gro-flush-timeout 20000" in history, history
+            assert f"""rollback  ynl --family netdev --do napi-set --json '{{"id": {napi_id}, "gro-flush-timeout": {before}}}': ok""" in history, history
+            assert machine.succeed("${napi} eth2 gro-flush-timeout").strip() == before
+            status, out = machine.execute(as_user("alice", "ephx -c ${napi} eth1 gro-flush-timeout 20000 2>&1"))
+            assert status != 0 and "Operation not permitted" in out, out
+            history = machine.succeed(as_user("alice", "ephx history -n 1"))
+            assert "eth1 is protected" in history, history
         # the programs end with the session
         machine.fail("test -e /sys/fs/bpf/ephx")
         assert "CapAmb:\t0000000000000000" in machine.succeed(as_user("alice", "grep CapAmb /proc/self/status"))

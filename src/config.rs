@@ -132,6 +132,12 @@ pub struct Netdev {
     pub af_xdp: bool,
     /// Whether XDP programs the session's user loads with a BPF token may attach to it
     pub xdp: bool,
+    /// Whether ntuple rules may be added, and the session's own deleted
+    pub ntuple: bool,
+    /// Whether the RSS indirection table and hash key may change, from the default table
+    pub rss: bool,
+    /// Whether the settings of its NAPI instances may change
+    pub napi: bool,
 }
 
 /// `IFLA_MTU`, `IFLA_TXQLEN` and the flags `IFF_UP`, `IFF_PROMISC` and `IFF_ALLMULTI`
@@ -227,6 +233,7 @@ impl Netdev {
             Features => self.features,
             Privflags => self.privflags,
             Fec => self.fec,
+            Rss => self.rss,
         }
     }
 }

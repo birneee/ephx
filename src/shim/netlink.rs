@@ -38,7 +38,18 @@ fn parsed<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
 /// Why the BPF programs refused `request`: what the policy doesn't allow, or what changing it
 /// would lose that ephx couldn't restore
 fn refusal(shim: &Shim, request: &Request) -> String {
-    let generic = "ephx allows only the link and ethtool settings it can roll back".to_owned();
+    let generic =
+        "ephx allows only the link, ethtool and NAPI settings it can roll back".to_owned();
+    if request.call.starts_with("NETDEV_CMD_NAPI_SET") {
+        let checked = request.dev.as_deref().map(|dev| {
+            shim.check_unprotected(dev)
+                .and_then(|()| shim.check_netdev(dev, "napi", |netdev| netdev.napi))
+        });
+        return match checked {
+            Some(Err(Error::Refused(reason))) => reason,
+            _ => "ephx allows only the NAPIs the allowed interfaces had when the session started, whose settings it journaled".into(),
+        };
+    }
     let Some(dev) = &request.dev else {
         return generic;
     };
@@ -71,7 +82,10 @@ fn refusal(shim: &Shim, request: &Request) -> String {
         (_, Some(Ethtool::Fec)) if !key::fec_readable(dev) => {
             return format!("ephx can't read back the FEC encoding of {dev}, so not restore it");
         }
-        (_, Some(group)) => netdev::lost_with(&mut host, dev, group),
+        (_, Some(group)) => {
+            let changes = shim.session().map(|session| session.changes);
+            netdev::lost_with(&mut host, dev, group, &changes.unwrap_or_default())
+        }
         (false, None) => vec![],
     };
     match lost.is_empty() {

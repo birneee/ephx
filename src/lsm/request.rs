@@ -1,10 +1,12 @@
 //! What a session's program asked for, decoded from a report, for the history and to tell the
 //! settings it asked for from those its request changed along
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    key::{Ethtool, Key},
+    key::{Ethtool, Key, napi},
     sys,
 };
 
@@ -72,22 +74,34 @@ fn name_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// The ids of the generic netlink families whose requests are decoded, where the kernel has them,
+/// and the interfaces of the NAPIs when the session started
+pub(super) struct Families {
+    pub ethtool: Option<u16>,
+    pub netdev: Option<u16>,
+    pub napis: HashMap<u32, String>,
+}
+
 impl Request {
     /// The message `request` of netlink protocol `protocol`
-    pub(super) fn decode(protocol: u16, request: &[u8], ethtool_family: Option<u16>) -> Request {
-        Request::decode_with(protocol, request, ethtool_family, &sys::interface_name)
+    pub(super) fn decode(protocol: u16, request: &[u8], families: &Families) -> Request {
+        Request::decode_with(protocol, request, families, &sys::interface_name)
     }
 
     fn decode_with(
         protocol: u16,
         request: &[u8],
-        ethtool_family: Option<u16>,
+        families: &Families,
         name_of_index: &dyn Fn(u32) -> Option<String>,
     ) -> Request {
+        let family = u16_at(request, 4);
         match protocol {
             NETLINK_ROUTE => route(request, name_of_index),
-            NETLINK_GENERIC if u16_at(request, 4) == ethtool_family && ethtool_family.is_some() => {
+            NETLINK_GENERIC if family.is_some() && family == families.ethtool => {
                 ethtool(request, name_of_index)
+            }
+            NETLINK_GENERIC if family.is_some() && family == families.netdev => {
+                netdev(request, &families.napis)
             }
             protocol => Request::unknown(format!(
                 "netlink protocol {protocol} message {}",
@@ -286,6 +300,43 @@ fn ethtool(request: &[u8], name_of_index: &dyn Fn(u32) -> Option<String>) -> Req
     request
 }
 
+/// A request of the netdev family of generic netlink: `napi-set`, with the interface of its NAPI
+/// among `napis`
+fn netdev(request: &[u8], napis: &HashMap<u32, String>) -> Request {
+    const NAPI_SET: u8 = 14;
+    const ID: u16 = 2;
+    let cmd = request.get(16).copied().unwrap_or_default();
+    if cmd != NAPI_SET {
+        return Request::unknown(format!("netdev netlink message {cmd}"));
+    }
+    let attributes = sys::netlink_attributes(request.get(20..).unwrap_or_default());
+    // the kernel takes the last of repeated attributes
+    let id = attributes
+        .iter()
+        .rev()
+        .find_map(|&(kind, value)| (kind == ID).then(|| u32_at(value, 0)).flatten());
+    let settings: Vec<(String, String)> = attributes
+        .iter()
+        .filter_map(|(kind, value)| {
+            let &(name, ..) = napi::SETTINGS.iter().find(|(_, k, ..)| k == kind)?;
+            let value = napi::number(value).map(|n| n.to_string());
+            Some((name.to_owned(), value.unwrap_or_default()))
+        })
+        .collect();
+    let dev = id.and_then(|id| napis.get(&id)).cloned();
+    let keys = settings.iter().filter_map(|(setting, _)| {
+        Some(Key::Napi {
+            dev: dev.clone()?,
+            id: id?,
+            setting: setting.clone(),
+        })
+    });
+    let keys: Vec<Key> = keys.collect();
+    let shown = id.map(|id| ("napi".to_owned(), id.to_string()));
+    let shown = shown.into_iter().chain(settings).collect();
+    Request::with("NETDEV_CMD_NAPI_SET", dev, shown).asking(keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,7 +363,12 @@ mod tests {
     }
 
     fn decode(protocol: u16, request: Vec<u8>) -> Request {
-        Request::decode_with(protocol, &request, Some(20), &names)
+        let families = Families {
+            ethtool: Some(20),
+            netdev: Some(21),
+            napis: HashMap::from([(33, "eth2".into())]),
+        };
+        Request::decode_with(protocol, &request, &families, &names)
     }
 
     fn link(dev: &str, setting: &str) -> Key {
@@ -372,5 +428,33 @@ mod tests {
         payload.extend(attribute(6, &4096u32.to_ne_bytes()));
         let request = decode(NETLINK_GENERIC, message(20, &payload));
         assert_eq!(request.call, "ETHTOOL_MSG_RINGS_SET eth2: rx 4096");
+    }
+
+    #[test]
+    fn decodes_napi_requests() {
+        let mut payload = vec![14u8, 1, 0, 0];
+        payload.extend(attribute(2, &33u32.to_ne_bytes()));
+        payload.extend(attribute(5, &2u32.to_ne_bytes()));
+        payload.extend(attribute(7, &20_000_000u64.to_ne_bytes()));
+        let request = decode(NETLINK_GENERIC, message(21, &payload));
+        assert_eq!(
+            request.call,
+            "NETDEV_CMD_NAPI_SET eth2: napi 33 defer-hard-irqs 2 irq-suspend-timeout 20000000"
+        );
+        let napi = |setting: &str| Key::Napi {
+            dev: "eth2".into(),
+            id: 33,
+            setting: setting.into(),
+        };
+        assert_eq!(
+            request.asked,
+            [napi("defer-hard-irqs"), napi("irq-suspend-timeout")]
+        );
+        // a NAPI of no interface the guardian knows
+        let mut payload = vec![14u8, 1, 0, 0];
+        payload.extend(attribute(2, &34u32.to_ne_bytes()));
+        let request = decode(NETLINK_GENERIC, message(21, &payload));
+        assert_eq!(request.call, "NETDEV_CMD_NAPI_SET: napi 34");
+        assert!(request.asked.is_empty());
     }
 }

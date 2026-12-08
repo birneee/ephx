@@ -220,8 +220,9 @@ fn keys_lost_on_unload(
             devs: interfaces.clone(),
         });
     }
+    let changes = shim.session()?.changes;
     for interface in &interfaces {
-        let mut unrestorable = netdev::lost_with(host, interface, Ethtool::Channels);
+        let mut unrestorable = netdev::lost_with(host, interface, Ethtool::Channels, &changes);
         unrestorable.extend(lost_devices(host, interface)?);
         if !unrestorable.is_empty() {
             return refuse(format!(

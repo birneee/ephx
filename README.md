@@ -61,8 +61,8 @@ anyone allowed to load modules effectively has root.
 | NIC settings | the real `ethtool -G/-L/-C/-K/-A`, `--set-fec`, `--set-priv-flags` and `ip link set`, confined by BPF LSM |
 | kernel modules | `modprobe`, `insmod`, `rmmod`, also replacing a loaded driver with your own build |
 | capabilities for a command | `perf` with `CAP_PERFMON`, without running it as root |
-| BPF hooks and AF_XDP sockets | a BPF token for the program and attach types the policy lists |
-| the same from programs, in any language | writes to those files, `finit_module`, `delete_module`, and the netlink requests the tools make (not ethtool's older ioctl) |
+| BPF hooks and AF_XDP sockets | a BPF token for the program and attach types the policy lists, AF_XDP sockets that prefer busy polling with any budget |
+| the same from programs, in any language | writes to those files, `finit_module`, `delete_module`, the netlink requests the tools make, `napi-set`, and ethtool's older ioctl for ntuple rules and RSS |
 
 Nothing runs as root on the user's word: ephx parses each command and refuses what it
 doesn't understand or couldn't undo. [docs/session.md](docs/session.md) has the details.

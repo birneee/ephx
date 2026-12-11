@@ -1,6 +1,6 @@
 //! `insmod PATH PARAMS` and `rmmod NAME`, which the guardian runs for a program's
-//! `finit_module` and `delete_module`, like those of modprobe, insmod and rmmod, for the
-//! modules the policy names
+//! `finit_module`, `init_module` (`insmod -`, the image on stdin) and `delete_module`, like
+//! those of modprobe, insmod and rmmod, for the modules the policy names
 
 use std::{
     fs, io,
@@ -27,21 +27,34 @@ pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     params.iter().try_for_each(|p| check_parameter(p))?;
-    // resolved as the caller, allowed and a plain file, before root opens it
     shim.session()?;
-    let path = sys::with_real_ids(|| fs::canonicalize(module))?;
-    let path = path.to_string_lossy().into_owned();
-    // a file modprobe loads for a listed module, or one it depends on, is loaded by name
-    if let Some(name) = listed_module_at(shim, &path) {
-        let mut command = vec!["modprobe".to_owned(), name.clone()];
-        command.extend(params.iter().cloned());
-        load_module(shim, &name, None, command)?;
-        return Ok(0);
-    }
-    if !sys::with_real_ids(|| fs::metadata(&path))?.is_file() {
-        return refuse(format!("{path} is not a file"));
-    }
-    let path = loadable(shim, &path)?;
+    let path = match module.as_str() {
+        key::MODULE_ON_STDIN => {
+            let image = key::read_module(io::stdin())?;
+            allowed_copy(shim, "module.ko", &image, |hash| {
+                format!(
+                    "the module image of init_module, which has no file the policy could name, is allowed only by its hash {hash} or `modules.any`"
+                )
+            })?
+        }
+        module => {
+            // resolved as the caller, allowed and a plain file, before root opens it
+            let path = sys::with_real_ids(|| fs::canonicalize(module))?;
+            let path = path.to_string_lossy().into_owned();
+            // a file modprobe loads for a listed module, or one it depends on, is loaded by
+            // name
+            if let Some(name) = listed_module_at(shim, &path) {
+                let mut command = vec!["modprobe".to_owned(), name.clone()];
+                command.extend(params.iter().cloned());
+                load_module(shim, &name, None, command)?;
+                return Ok(0);
+            }
+            if !sys::with_real_ids(|| fs::metadata(&path))?.is_file() {
+                return refuse(format!("{path} is not a file"));
+            }
+            loadable(shim, &path)?
+        }
+    };
     let mut command = vec!["insmod".to_owned(), path.clone()];
     command.extend(params.iter().cloned());
     let name = shim.host().module_file_name(&path)?;
@@ -51,8 +64,7 @@ pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
 
 /// The file to load for the file `path`: itself with `modules.any`, or where the policy names
 /// it and root alone can replace it, as then the path tells what is loaded; else, where the
-/// policy names the hash of its contents, a copy of them only root can replace, so that what
-/// is loaded is what was hashed
+/// policy names the hash of its decompressed contents, a copy of them
 fn loadable(shim: &Shim, path: &str) -> Result<String> {
     let modules = &shim.rules.modules;
     if modules.any == Some(true) {
@@ -66,27 +78,35 @@ fn loadable(shim: &Shim, path: &str) -> Result<String> {
     if listed && replaceable.is_none() {
         return Ok(path.into());
     }
-    let contents = sys::with_real_ids(|| fs::read(path))?;
-    let hash = config::module_hash(&contents);
-    if modules.load.contains(&hash) {
-        return Ok(root_copy(path, &hash, &contents)?);
-    }
-    refuse(match replaceable {
+    let module = key::read_module(sys::with_real_ids(|| fs::File::open(path))?)?;
+    let name = format!("{}.ko", key::module_name(path));
+    allowed_copy(shim, &name, &module, |hash| match replaceable {
         Some(through) => format!(
-            "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, or the hash of a file, {hash} here, and `modules.any` allows any",
+            "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, or the hash of a module, {hash} here, and `modules.any` allows any",
             through.display()
         ),
         None => format!("module {path} is not allowed, by its file or its hash {hash}"),
     })
 }
 
-/// A copy of the module file `path`, whose `contents` have `hash`, below `MODULE_COPIES`, in
-/// a directory named by the hash, which keeps it for the rollback to load again; one that
-/// exists has these contents, as only root writes there
-fn root_copy(path: &str, hash: &str, contents: &[u8]) -> io::Result<String> {
+/// A copy of the decompressed `module`, named `name`, where `modules.any` or the hash of it in
+/// `modules.load` allows it, else the refusal `refused` makes of the hash: below
+/// `MODULE_COPIES`, in a directory named by the hash, where only root can replace it, so that
+/// what is loaded is what was hashed, and which keeps it for the rollback to load again; one
+/// that exists has these contents, as only root writes there
+fn allowed_copy(
+    shim: &Shim,
+    name: &str,
+    module: &[u8],
+    refused: impl FnOnce(&str) -> String,
+) -> Result<String> {
+    let modules = &shim.rules.modules;
+    let hash = config::module_hash(module);
+    if modules.any != Some(true) && !modules.load.contains(&hash) {
+        return refuse(refused(&hash));
+    }
     let dir = Path::new(MODULE_COPIES).join(hash.replace(':', "-"));
-    // insmod tells a compressed module by the file's extension
-    let copy = dir.join(Path::new(path).file_name().unwrap_or_default());
+    let copy = dir.join(name);
     if !copy.exists() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -94,7 +114,7 @@ fn root_copy(path: &str, hash: &str, contents: &[u8]) -> io::Result<String> {
             .create(&dir)?;
         // written whole before it gets its name, so that no load reads a part of it
         let partial = dir.join(format!(".partial-{}", std::process::id()));
-        fs::write(&partial, contents)?;
+        fs::write(&partial, module)?;
         fs::rename(&partial, &copy)?;
     }
     Ok(copy.to_string_lossy().into_owned())

@@ -13,7 +13,7 @@ mod seccomp;
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
@@ -479,6 +479,7 @@ impl Emulator {
                 let nix_store = self.nix_store.as_deref();
                 modules::load(pid, args[0], args[1], args[2], nix_store)
             }
+            libc::SYS_init_module => modules::load_image(pid, args[0], args[1], args[2]),
             libc::SYS_delete_module => modules::unload(pid, args[0], args[1]),
             libc::SYS_ioctl if args[1] as u32 == libc::SIOCETHTOOL as u32 => {
                 ethtool::ioctl(pid, args[2])
@@ -524,7 +525,7 @@ impl Emulator {
             .env_clear()
             .env("EPHX_INVOKED", &run.invoked)
             .env("EPHX_GUARDIAN", &self.secret)
-            .stdin(Stdio::piped())
+            .stdin(sys::memfd_with(&run.input)?)
             .stdout(stdout)
             .stderr(stderr.map_or_else(Stdio::null, Stdio::from));
         // SAFETY: the guardian is single-threaded, so the child may allocate before it execs
@@ -538,11 +539,7 @@ impl Emulator {
                 caller.take_setuid_ids()
             })
         };
-        let mut shim = shim.spawn()?;
-        // within a page, so it fits the pipe and never blocks
-        if let Some(mut stdin) = shim.stdin.take() {
-            let _ = stdin.write_all(&run.input);
-        }
+        let shim = shim.spawn()?;
         let pidfd = sys::pidfd_open(shim.id() as libc::pid_t)?;
         self.running.push(Emulation {
             shim,

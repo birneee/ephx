@@ -42,6 +42,7 @@ pub fn program() -> Vec<libc::sock_filter> {
         Jump(libc::BPF_JEQ, nr(libc::SYS_openat), "openat", NEXT),
         Jump(libc::BPF_JEQ, nr(libc::SYS_ioctl), "ioctl", NEXT),
         Jump(libc::BPF_JEQ, nr(libc::SYS_finit_module), "notify", NEXT),
+        Jump(libc::BPF_JEQ, nr(libc::SYS_init_module), "notify", NEXT),
         Jump(libc::BPF_JEQ, nr(libc::SYS_delete_module), "notify", NEXT),
     ];
     // musl opens files by these
@@ -155,6 +156,7 @@ mod tests {
         let write_only = libc::O_WRONLY as u64 | libc::O_CREAT as u64;
         let cases = [
             (libc::SYS_finit_module, [0, 0, 0], notify),
+            (libc::SYS_init_module, [0, 0, 0], notify),
             (libc::SYS_delete_module, [0, 0, 0], notify),
             // ethtool's ioctl, SIOCETHTOOL, alone, not another like FIONREAD
             (libc::SYS_ioctl, [3, 0x8946, 0], notify),

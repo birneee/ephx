@@ -1,4 +1,4 @@
-//! `finit_module` and `delete_module`, emulated as `insmod` and `rmmod`
+//! `finit_module`, `init_module` and `delete_module`, emulated as `insmod` and `rmmod`
 
 use std::{
     fs, io,
@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Decision, ShimRun};
-use crate::{namespace, shim::ShimTool, sys};
+use crate::{key, namespace, shim::ShimTool, sys};
 
 const MODULE_INIT_IGNORE_CHECKS: u64 =
     (libc::MODULE_INIT_IGNORE_MODVERSIONS | libc::MODULE_INIT_IGNORE_VERMAGIC) as u64;
@@ -37,18 +37,35 @@ pub fn load(
         Some(store_root) => namespace::host_path(store_root, Path::new(&path)),
         None => PathBuf::from(path),
     };
-    let params = sys::read_string(pid, params, MAX_MODULE_PARAMETERS)?;
     let mut args = vec![path.to_string_lossy().into_owned()];
-    args.extend(
-        String::from_utf8_lossy(&params)
-            .split_whitespace()
-            .map(str::to_owned),
-    );
+    args.extend(parameters(pid, params)?);
     Ok(Decision::emulate(ShimRun::command(
         "finit_module",
         ShimTool::Insmod,
         args,
     )))
+}
+
+/// `init_module(image, len, params)`, which kmod makes for a module it decompressed itself, in
+/// another format than the kernel's, as `insmod - PARAMS` with a copy of the image on stdin
+pub fn load_image(pid: libc::pid_t, image: u64, len: u64, params: u64) -> io::Result<Decision> {
+    if len > key::MAX_MODULE_SIZE {
+        return Ok(Decision::Fail(libc::EFBIG));
+    }
+    let mut copy = vec![0; len as usize];
+    sys::read_memory(pid, image, &mut copy)?;
+    let mut args = vec![key::MODULE_ON_STDIN.to_owned()];
+    args.extend(parameters(pid, params)?);
+    let mut run = ShimRun::command("init_module", ShimTool::Insmod, args);
+    run.input = copy;
+    Ok(Decision::emulate(run))
+}
+
+/// The parameters of a module load at address `params` of process `pid`
+fn parameters(pid: libc::pid_t, params: u64) -> io::Result<Vec<String>> {
+    let params = sys::read_string(pid, params, MAX_MODULE_PARAMETERS)?;
+    let params = String::from_utf8_lossy(&params);
+    Ok(params.split_whitespace().map(str::to_owned).collect())
 }
 
 /// `delete_module(name, flags)` as `rmmod NAME`, refusing to force it

@@ -34,6 +34,7 @@ the user, so they go through the policy and the journal:
 |---|---|
 | `open`, `openat` or `creat` of a file below `/proc/sys`, `/sys` or `/proc` for writing | a check that the policy allows writing the file; the program gets a file through which each `write` waits for ephx, which checks the value, journals it and writes it as root, like `sysctl -w` or `sudo tee` did. Its reads show the file as you may read it. An interrupt's `smp_affinity` and `smp_affinity_list` are journaled by the interrupt's name, so they are restored even if its driver gives it a new number. Below `/proc/self` and other processes' directories, writes go to the kernel. |
 | `finit_module(fd, params, flags)` | `insmod PATH PARAMS`, with the path of the opened file. A file modprobe loads for a module the policy names, or one it depends on, is loaded as `modprobe NAME PARAMS`. Forcing flags, memfds and deleted files fail with `EPERM`. |
+| `init_module(image, len, params)`, as kmod makes it for a module compressed in another format than the kernel's | `insmod - PARAMS` with the image; allowed only by its hash or `modules.any`, never by the name inside it |
 | `delete_module(name, flags)` | `rmmod NAME`; forced (`O_TRUNC`) fails with `EPERM` |
 | `ioctl(fd, SIOCETHTOOL, …)` adding or deleting an ntuple rule, or setting RSS (`ETHTOOL_SRXCLSRLINS`, `_SRXCLSRLDEL`, `_SRSSH`, `_SRXFHINDIR`), as `ethtool -N/-U/-X` makes it | the rule or the RSS settings, checked against the device's `ntuple` or `rss` and journaled; a rule asked for at no location gets the first free one, which the program reads back. The other ethtool commands go to the kernel, see [Interfaces](#interfaces). |
 
@@ -43,9 +44,6 @@ go to the program's stderr. The history shows the call, like
 another network namespace, where a sysctl means another one, go to the kernel. A file opened this way and passed to
 a process outside the session can't be written from there, and none can be after the
 session.
-
-Not intercepted, so failing as without ephx: `init_module` with an image in memory (see
-[design.md](design.md#syscall-emulation)).
 
 ## Interfaces
 
@@ -106,7 +104,7 @@ nix-run-remote, keep the store below a directory of yours and mount it at `/nix/
 user namespace. A setuid program like ephx loses its rights there, so it runs outside, where
 the store isn't. Where `NIX_REMOTE` names such a store, as Nix reads it (`local?root=DIR` or
 the path `DIR`), the session shows its store paths at `/nix/store` too, so
-`NIX_REMOTE=local?root=DIR ephx -- /nix/store/…/bin/tool` runs the tool. `DIR/nix/store` must
+`NIX_REMOTE=local?root=DIR ephx -c /nix/store/…/bin/tool` runs the tool. `DIR/nix/store` must
 be your own directory. Other stores in `NIX_REMOTE`, like `daemon`, change nothing.
 
 As a host may have no `/nix` to mount the store on, such a session gets a root of its own,

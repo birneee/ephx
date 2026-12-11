@@ -566,6 +566,20 @@ pkgs.testers.runNixOSTest {
         machine.fail("grep -q '^own ' /proc/modules")
         history = machine.succeed(as_user("alice", "ephx history -v -n 1"))
         assert " ok " in history.splitlines()[0] and "applied:  insmod /run/ephx/modules/sha256-" in history, history
+        # the hash is the decompressed module's: in the kernel's format, xz here, kmod makes
+        # finit_module, in another it decompresses the module itself and makes init_module
+        assert machine.succeed("cat /sys/module/compression").strip() == "xz"
+        machine.succeed(as_user("alice", "mkdir ~/c && ${pkgs.xz}/bin/xz -c ~/own.ko > ~/c/own.ko.xz && ${pkgs.zstd}/bin/zstd -q ~/own.ko -o ~/c/own.ko.zst"))
+        for compressed, call in [("c/own.ko.xz", "finit_module: insmod /home/alice/c/own.ko.xz"), ("c/own.ko.zst", "init_module: insmod -")]:
+            out = machine.succeed(as_user("alice", f"ephx -c sh -c 'insmod ~/{compressed} && grep -c \"^own \" /proc/modules'"))
+            assert out.strip() == "1", out
+            machine.fail("grep -q '^own ' /proc/modules")
+            history = machine.succeed(as_user("alice", "ephx history -n 1"))
+            assert " ok " in history.splitlines()[0] and call in history and "rmmod own: ok" in history, history
+        # an image is never allowed by its name, which whoever built it chose
+        machine.succeed("${pkgs.xz}/bin/xz -dc $(modinfo -n dummy) | ${pkgs.zstd}/bin/zstd -q -o /tmp/dummy.ko.zst")
+        status, out = machine.execute(as_user("alice", "ephx -c insmod /tmp/dummy.ko.zst 2>&1"))
+        assert status != 0 and "the module image of init_module, which has no file the policy could name, is allowed only by its hash sha256:" in out, out
 
     with subtest("a second user gets told who holds the machine"):
         machine.execute(as_user("alice", "ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864; sleep 300'") + " >/dev/null 2>&1 &")

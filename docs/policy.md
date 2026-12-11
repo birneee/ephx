@@ -118,9 +118,11 @@ Numbers take a range, `[min, max]` inclusive, `true` for any value, or `false` f
   - by file, for `insmod`, if root alone can replace it: it and every directory above it
     are root's and writable by nobody else, or sticky like `/nix/store`. Otherwise the path
     wouldn't tell what is loaded.
-  - by the hash of a file's contents, `sha256:` and the hex of `sha256sum FILE`, for
-    `insmod` of a file anywhere with these contents, like your own build or one from your
-    own Nix store. ephx reads the file once, checks the hash and loads a copy only root can
+  - by the hash of the decompressed module, `sha256:` and the hex of `sha256sum x.ko`, or
+    of `xz -dc x.ko.xz | sha256sum` (`zstd -dc`, `gzip -dc`), the same whatever the
+    compression, for a module anywhere with these contents, like your own build or one from
+    your own Nix store, and for the image a program passes to `init_module`, which only a
+    hash allows. ephx reads the module once, checks the hash and loads a copy only root can
     replace, from `/run/ephx/modules`, so that replacing the file afterwards changes
     nothing.
 

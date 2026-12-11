@@ -18,7 +18,7 @@ pub use signals::*;
 use std::{
     ffi::CString,
     fs::{self, File},
-    io,
+    io::{self, Seek, Write},
     mem::zeroed,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
@@ -204,6 +204,18 @@ pub fn random_hex(bytes: usize) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     Ok(hex(&buffer))
+}
+
+/// An anonymous file holding `contents`, read from its start: unlike a pipe, filling it never
+/// waits for a reader
+pub fn memfd_with(contents: &[u8]) -> io::Result<File> {
+    let name = c_string("ephx")?;
+    let mut file = File::from(owned(unsafe {
+        libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC)
+    })?);
+    file.write_all(contents)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 /// `bytes` in lowercase hex

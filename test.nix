@@ -234,6 +234,8 @@ pkgs.testers.runNixOSTest {
                 "/opt/drivers/patched.ko.xz"
                 # allowed, but alice could replace it
                 "/home/alice/own.ko.xz"
+                # the out-of-tree module, wherever it is
+                "sha256:${builtins.hashFile "sha256" "${ownModule}/own.ko"}"
               ];
               unload = [ "e1000e" ];
             };
@@ -552,9 +554,18 @@ pkgs.testers.runNixOSTest {
         assert "finit_module: insmod /home/bob/own.ko" in machine.succeed(as_user("bob", "ephx history -n 1"))
         # without it, a file must be listed, also one only root could have put there, as in the
         # sticky /tmp
-        machine.succeed("install ${ownModule}/own.ko /tmp/own.ko")
-        status, out = machine.execute(as_user("alice", "ephx -c insmod /tmp/own.ko 2>&1"))
-        assert status != 0 and "module /tmp/own.ko is not allowed" in out, out
+        machine.succeed("install $(modinfo -n dummy) /tmp/dummy.ko.xz")
+        status, out = machine.execute(as_user("alice", "ephx -c insmod /tmp/dummy.ko.xz 2>&1"))
+        assert status != 0 and "module /tmp/dummy.ko.xz is not allowed, by its file or its hash sha256:" in out, out
+        # or its hash: loaded from root's copy, also where alice could replace the file, and
+        # unloaded by alice, as the session loaded it
+        machine.succeed("install -o alice ${ownModule}/own.ko /home/alice/own.ko")
+        script = "insmod ~/own.ko && grep -c '^own ' /proc/modules && sudo rmmod own"
+        out = machine.succeed(as_user("alice", f"ephx -c sh -c {shlex.quote(script)}"))
+        assert out.strip() == "1", out
+        machine.fail("grep -q '^own ' /proc/modules")
+        history = machine.succeed(as_user("alice", "ephx history -v -n 1"))
+        assert " ok " in history.splitlines()[0] and "applied:  insmod /run/ephx/modules/sha256-" in history, history
 
     with subtest("a second user gets told who holds the machine"):
         machine.execute(as_user("alice", "ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864; sleep 300'") + " >/dev/null 2>&1 &")

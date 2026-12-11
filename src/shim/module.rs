@@ -2,14 +2,21 @@
 //! `finit_module` and `delete_module`, like those of modprobe, insmod and rmmod, for the
 //! modules the policy names
 
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+};
 
 use super::{Error, Result, Shim, refuse};
 use crate::{
-    irq,
+    config, irq,
     key::{self, BUILTIN, Ethtool, Host, Key, LOADED, UNLOADED},
     netdev, sys,
 };
+
+/// Where the copies of module files the policy names by hash are loaded from
+const MODULE_COPIES: &str = "/run/ephx/modules";
 
 pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
     let Some((module, params)) = args.split_first() else {
@@ -31,23 +38,66 @@ pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
         load_module(shim, &name, None, command)?;
         return Ok(0);
     }
-    shim.rules
-        .allows_module(&key::module_name(&path), Some(&path))
-        .or_else(refuse)?;
     if !sys::with_real_ids(|| fs::metadata(&path))?.is_file() {
         return refuse(format!("{path} is not a file"));
     }
-    if shim.rules.modules.any != Some(true) {
-        check_only_root_can_replace(&path)?;
-    }
+    let path = loadable(shim, &path)?;
     let mut command = vec!["insmod".to_owned(), path.clone()];
     command.extend(params.iter().cloned());
     let name = shim.host().module_file_name(&path)?;
-    shim.rules
-        .allows_module(&name, Some(&path))
-        .or_else(refuse)?;
     load_module(shim, &name, Some(&path), command)?;
     Ok(0)
+}
+
+/// The file to load for the file `path`: itself with `modules.any`, or where the policy names
+/// it and root alone can replace it, as then the path tells what is loaded; else, where the
+/// policy names the hash of its contents, a copy of them only root can replace, so that what
+/// is loaded is what was hashed
+fn loadable(shim: &Shim, path: &str) -> Result<String> {
+    let modules = &shim.rules.modules;
+    if modules.any == Some(true) {
+        return Ok(path.into());
+    }
+    let listed = modules.load.iter().any(|m| m == path);
+    let replaceable = match listed {
+        true => replaceable_through(path)?,
+        false => None,
+    };
+    if listed && replaceable.is_none() {
+        return Ok(path.into());
+    }
+    let contents = sys::with_real_ids(|| fs::read(path))?;
+    let hash = config::module_hash(&contents);
+    if modules.load.contains(&hash) {
+        return Ok(root_copy(path, &hash, &contents)?);
+    }
+    refuse(match replaceable {
+        Some(through) => format!(
+            "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, or the hash of a file, {hash} here, and `modules.any` allows any",
+            through.display()
+        ),
+        None => format!("module {path} is not allowed, by its file or its hash {hash}"),
+    })
+}
+
+/// A copy of the module file `path`, whose `contents` have `hash`, below `MODULE_COPIES`, in
+/// a directory named by the hash, which keeps it for the rollback to load again; one that
+/// exists has these contents, as only root writes there
+fn root_copy(path: &str, hash: &str, contents: &[u8]) -> io::Result<String> {
+    let dir = Path::new(MODULE_COPIES).join(hash.replace(':', "-"));
+    // insmod tells a compressed module by the file's extension
+    let copy = dir.join(Path::new(path).file_name().unwrap_or_default());
+    if !copy.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // written whole before it gets its name, so that no load reads a part of it
+        let partial = dir.join(format!(".partial-{}", std::process::id()));
+        fs::write(&partial, contents)?;
+        fs::rename(&partial, &copy)?;
+    }
+    Ok(copy.to_string_lossy().into_owned())
 }
 
 /// The module whose file modprobe loads is `path`, of those the policy names and those they
@@ -58,7 +108,11 @@ fn listed_module_at(shim: &Shim, path: &str) -> Option<String> {
     let host = shim.host();
     // modprobe's files are named after their module
     let named = key::module_name(path);
-    let listed = shim.rules.modules.load.iter().filter(|m| !m.contains('/'));
+    let listed = shim
+        .rules
+        .modules
+        .names_and_files()
+        .filter(|m| !m.contains('/'));
     let mut names = listed
         .flat_map(|m| {
             let name = key::module_name(m);
@@ -73,22 +127,18 @@ fn listed_module_at(shim: &Shim, path: &str) -> Option<String> {
     })
 }
 
-/// Refuses a file named by the policy that someone but root could replace, as by then the
-/// path wouldn't tell what is loaded: the file and every directory above it must be root's
-/// and writable by root alone, or be sticky directories, like `/nix/store`, where nobody may
-/// replace root's entries
-fn check_only_root_can_replace(path: &str) -> Result<()> {
+/// Where someone but root could replace the file `path`, if anywhere: the file and every
+/// directory above it must be root's and writable by root alone, or be sticky directories,
+/// like `/nix/store`, where nobody may replace root's entries
+fn replaceable_through(path: &str) -> io::Result<Option<PathBuf>> {
     for file in Path::new(path).ancestors() {
         let metadata = sys::with_real_ids(|| fs::metadata(file))?;
         let sticky = metadata.is_dir() && metadata.mode() & libc::S_ISVTX != 0;
         if metadata.uid() != 0 || (metadata.mode() & 0o022 != 0 && !sticky) {
-            return refuse(format!(
-                "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, `modules.any` allows any",
-                file.display()
-            ));
+            return Ok(Some(file.to_owned()));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Refuses a module parameter that isn't `name=value` in plain characters: kmod hands
@@ -133,7 +183,22 @@ fn load_module(shim: &Shim, name: &str, path: Option<&str>, command: Vec<String>
 }
 
 fn unload_module(shim: &Shim, name: &str) -> Result<()> {
-    shim.rules.allows_module(name, None).or_else(refuse)?;
+    // a module the session loaded is unloaded under the key it was loaded with, so that the
+    // rollback, undoing this first, loads it the same way; also one loaded by its hash,
+    // which names no module
+    let loaded_by_session = shim
+        .session()?
+        .changes
+        .into_iter()
+        .rev()
+        .find_map(|change| {
+            let loaded = matches!(&change.key, Key::Module { name: module, .. } if module == name)
+                && change.old == UNLOADED;
+            loaded.then_some(change.key)
+        });
+    if loaded_by_session.is_none() {
+        shim.rules.allows_module(name).or_else(refuse)?;
+    }
     // the modules using it are unloaded with it
     let users = key::module_users(name);
     for interface in &shim.protected {
@@ -150,18 +215,6 @@ fn unload_module(shim: &Shim, name: &str) -> Result<()> {
         _ => return Ok(()),
     }
     let mut host = shim.host();
-    // a module the session loaded is unloaded under the key it was loaded with, so that the
-    // rollback, undoing this first, loads it the same way
-    let loaded_by_session = shim
-        .session()?
-        .changes
-        .into_iter()
-        .rev()
-        .find_map(|change| {
-            let loaded = matches!(&change.key, Key::Module { name: module, .. } if module == name)
-                && change.old == UNLOADED;
-            loaded.then_some(change.key)
-        });
     let (key, observed) = match loaded_by_session {
         Some(key) => (key, vec![]),
         None => (

@@ -27,12 +27,39 @@ fn printable(text: &str) -> String {
     text.chars().map(replace).collect()
 }
 
+/// The widest command a summary shows whole
+const SUMMARY_WIDTH: usize = 60;
+
 /// What a session runs, as its user wrote it
 pub fn describe_command(command: &[String]) -> String {
     match command {
         [shell] if shell == "bash" => "an interactive shell".into(),
-        [shell, flag, rest @ ..] if shell == "bash" && flag == "-c" => quote_all(rest),
-        command => quote_all(command),
+        command => quote_all(written(command)),
+    }
+}
+
+/// `describe_command` on one short line: a script or a longer command by the start of its
+/// first line, followed by `…`
+pub fn summarize_command(command: &[String]) -> String {
+    let described = describe_command(command);
+    if described.chars().count() <= SUMMARY_WIDTH {
+        return described;
+    }
+    let text = written(command).join(" ");
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let first: String = first
+        .into_iter()
+        .flat_map(str::chars)
+        .take(SUMMARY_WIDTH)
+        .collect();
+    format!("{first} …")
+}
+
+/// The words the user wrote, without the `bash -c` ephx runs them with
+fn written(command: &[String]) -> &[String] {
+    match command {
+        [shell, flag, rest @ ..] if shell == "bash" && flag == "-c" => rest,
+        command => command,
     }
 }
 
@@ -62,7 +89,7 @@ pub fn status(config: &Config) -> io::Result<()> {
             session.user,
             sys::local_time(session.start, "%Y-%m-%d %H:%M"),
             format_duration(now().saturating_sub(session.start)),
-            describe_command(&session.command),
+            summarize_command(&session.command),
             session.id,
             session.pid,
         ),
@@ -117,9 +144,10 @@ pub fn history(config: &Config, all: bool, verbose: bool, count: usize) -> io::R
 fn print_session(session: &SessionRecords, boot_id: &str, running: Option<&str>, verbose: bool) {
     let result = session.result(boot_id, running);
     let (start, command) = match session.start().map(|r| (r.time, &r.event)) {
-        Some((time, Event::Start { command, .. })) => (time, describe_command(command)),
-        _ => (session.records[0].time, "(start rotated away)".into()),
+        Some((time, Event::Start { command, .. })) => (time, Some(command)),
+        _ => (session.records[0].time, None),
     };
+    let summary = command.map_or("(start rotated away)".into(), |c| summarize_command(c));
     let duration = session.records.iter().find_map(|r| match &r.event {
         Event::End { duration, .. } => Some(*duration),
         _ => None,
@@ -138,9 +166,15 @@ fn print_session(session: &SessionRecords, boot_id: &str, running: Option<&str>,
         session.user,
         format_duration(duration),
         result,
-        command,
+        summary,
         session.id
     );
+    if verbose && let Some(command) = command {
+        let described = describe_command(command);
+        if described != summary {
+            say!("    command   {described}");
+        }
+    }
     // without `verbose`, what one command changed along and the rollback are summarized
     let folds = |a: &Record, b: &Record| match (&a.event, &b.event) {
         (
@@ -233,5 +267,23 @@ fn print_event(event: &Event) {
             say!("    ({events_dropped} events over the limit not logged)")
         }
         Event::End { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_scripts_by_their_first_line() {
+        let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(summarize_command(&words(&["sleep", "600"])), "sleep 600");
+        let script = words(&[
+            "bash",
+            "-c",
+            "\nset -x\nsudo ethtool -N enp1s0 flow-type udp4 dst-port 9999 action 1\n",
+        ]);
+        assert_eq!(summarize_command(&script), "set -x …");
+        assert_eq!(summarize_command(&words(&["bash"])), "an interactive shell");
     }
 }

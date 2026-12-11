@@ -203,5 +203,10 @@ pub fn random_hex(bytes: usize) -> io::Result<String> {
     if rc != bytes as isize {
         return Err(io::Error::last_os_error());
     }
-    Ok(buffer.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&buffer))
+}
+
+/// `bytes` in lowercase hex
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

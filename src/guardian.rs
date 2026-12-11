@@ -247,7 +247,7 @@ fn busy(state: &State) {
             session.user,
             sys::local_time(session.start, "%H:%M"),
             report::format_duration(now().saturating_sub(session.start)),
-            report::describe_command(&session.command)
+            report::summarize_command(&session.command)
         ),
         _ => message!("ephx: machine in use"),
     }
@@ -418,7 +418,7 @@ fn end(config: &Config, state: &State, session: Session, crashed: bool) -> io::R
             message!("ephx: rollback of `{}`: {outcome}", change.applied());
         }
         // a setting journaled in case the session's programs change it, which they didn't
-        if change.new == key::PENDING && *outcome == Outcome::Unchanged {
+        if change.new == key::PENDING && *outcome == Outcome::AlreadyUndone {
             return;
         }
         // failures are always logged, the rest within the session's limit

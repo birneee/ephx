@@ -18,7 +18,7 @@ change the listed interfaces, see [below](#interfaces). The same holds for any p
 | `sysctl` | Its writes to `/proc/sys`, each value checked on its own; reads show what you may read. |
 | `sudo` | Runs the command as you, with the capabilities the session gave you. Accepts `-E -H -n -S -P -A`, `-u root`, `--preserve-env`, and `-v`/`-k` alone. Refuses `-i -s -e -l` and other users. |
 | `modprobe` | Loads the modules the policy names, with their dependencies, and their parameters (`name=value`); `-r` unloads. Queries such as `-n`, `-c` and `--show-depends` show what you may read. |
-| `insmod FILE [PARAMS]` | For files the policy lists that root alone can replace, the files of the modules it names, and any file with `modules.any` |
+| `insmod FILE [PARAMS]` | For files the policy lists that root alone can replace, files whose hash it lists (loaded from a copy only root can replace), the files of the modules it names, and any file with `modules.any` |
 | `rmmod MODULE…` | Without `-f`, only modules the session loaded or the policy's `modules.unload` lists. A module others use is refused as without ephx (`rmmod: ERROR: Module … is in use`); unload those first, or use `modprobe -r --remove-holders`. |
 | commands with capabilities | Commands the policy names, e.g. `perf` with `perfmon`, run as the user with those ambient capabilities |
 
@@ -123,7 +123,7 @@ capabilities work as above. They are a setuid copy of ephx, which run by its own
 
 A module from your store, like `insmod /nix/store/…-driver/driver.ko`, is loaded from where it
 is on the host, `DIR/nix/store/…`, as the history shows. As you can replace that file, this
-needs the policy's `modules.any`.
+needs its hash in the policy's `modules.load`, or `modules.any`.
 
 ## BPF hooks and AF_XDP sockets
 

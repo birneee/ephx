@@ -29,7 +29,7 @@ pause = true
 features = true
 
 [groups.ephx-drivers]          # opt-in, effectively root
-modules = { load = ["ice", "/opt/drivers/ice.ko"], unload = ["ice"], any = true }
+modules = { load = ["ice", "/opt/drivers/ice.ko", "sha256:<hex of sha256sum quic.ko>"], unload = ["ice"], any = true }
 capabilities = { "/home/alice/xdp-bench" = ["net_raw"] }
 rlimits = { memlock = "1G" }
 bpf_token = { cmds = ["map_create", "prog_load", "link_create"], maps = ["xskmap"], progs = ["xdp"], attachs = ["xdp"] }
@@ -113,13 +113,21 @@ Numbers take a range, `[min, max]` inclusive, `true` for any value, or `false` f
   taking the link down or replacing the driver is already allowed, and each change is rolled
   back.
 - **`modules`:** kernel modules. `load` names those that may be loaded, and unloaded again,
-  by name, or by file for `insmod`; the modules a listed one depends on may be loaded with
-  it. A file is loaded only if root alone can replace it: it and every directory above it
-  are root's and writable by nobody else, or sticky like `/nix/store`. Otherwise the path
-  wouldn't tell what is loaded. `any = true` allows any module, by name or by any file, like
-  your own build or one from your own Nix store: effectively root, as is loading a module
-  at all. `unload` names modules loaded before the session that may be unloaded, though their
-  devices lose their configuration, see [rollback.md](rollback.md): only for hosts that
+  in three ways:
+  - by name, for `modprobe`; the modules a listed one depends on may be loaded with it
+  - by file, for `insmod`, if root alone can replace it: it and every directory above it
+    are root's and writable by nobody else, or sticky like `/nix/store`. Otherwise the path
+    wouldn't tell what is loaded.
+  - by the hash of a file's contents, `sha256:` and the hex of `sha256sum FILE`, for
+    `insmod` of a file anywhere with these contents, like your own build or one from your
+    own Nix store. ephx reads the file once, checks the hash and loads a copy only root can
+    replace, from `/run/ephx/modules`, so that replacing the file afterwards changes
+    nothing.
+
+  A session may always unload a module it loaded. `any = true` allows any module, by name
+  or by any file: effectively root, as is loading a module at all. `unload` names modules
+  loaded before the session that may be unloaded, though their devices lose their
+  configuration, see [rollback.md](rollback.md): only for hosts that
   configure the devices again when the module is loaded again.
 - **`capabilities`:** programs, by name or path, and the capabilities they run with. A name
   means the program of that name where the system's tools are (see `tools`), never one the

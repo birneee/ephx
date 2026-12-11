@@ -66,7 +66,7 @@ The history's `applied` and `rollback` commands are these renderings, so what is
 | `grant` | the request (`token` or `af_xdp`), pid and name of the process that asked at the socket |
 | `stop` | processes left over, whether they had to be killed |
 | `changed_outside` | the applied command of a key that held something else before the rollback, and what it held |
-| `rollback` | the rollback command, its outcome: `ok`, `unchanged`, `failed: …` |
+| `rollback` | the rollback command, its outcome: `ok`, `already undone` (the old state was back already, or the change never applied), `failed: …` |
 | `end` | result `ok`, `failed` or `crashed`, duration, events dropped |
 
 Each record also carries the time, the session id and the user. Read-only passthrough calls are not logged.

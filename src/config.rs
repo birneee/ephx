@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
 
 use crate::{
     grants::Permissions,
@@ -96,7 +97,8 @@ pub struct Rules {
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Modules {
-    /// By name, or by file: loaded with `finit_module`, and unloaded again
+    /// By name, by a file only root can replace, or by the hash of a file's contents
+    /// (`module_hash`): loaded with `finit_module`, and unloaded again
     pub load: Vec<String>,
     /// Whether any module may be loaded, by name or by any file, and unloaded again:
     /// effectively root
@@ -104,6 +106,14 @@ pub struct Modules {
     /// By name: loaded before the session, and unloaded although its devices lose their
     /// configuration, as the host configures them again when the rollback loads it again
     pub unload: Vec<String>,
+}
+
+impl Modules {
+    /// The entries of `load` that name a module, or a file, which is named after its module;
+    /// not hashes
+    pub fn names_and_files(&self) -> impl Iterator<Item = &String> {
+        self.load.iter().filter(|m| !m.starts_with(HASH_PREFIX))
+    }
 }
 
 /// Resource limits of the session's processes, like `setrlimit`'s
@@ -324,7 +334,23 @@ impl Rules {
     fn validate(&self) -> Result<(), String> {
         self.check_caps()?;
         self.check_files()?;
+        self.check_modules()?;
         self.check_bpf()
+    }
+
+    /// Whether every hash in `modules.load` is one `module_hash` makes
+    fn check_modules(&self) -> Result<(), String> {
+        let malformed = self.modules.load.iter().find(|m| {
+            m.strip_prefix(HASH_PREFIX).is_some_and(|hex| {
+                hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+        });
+        if let Some(hash) = malformed {
+            return Err(format!(
+                "modules: {hash} is not {HASH_PREFIX} and 64 lowercase hex digits"
+            ));
+        }
+        Ok(())
     }
 
     /// Whether every capability granted is one of `PROCESS_CAPS`
@@ -435,18 +461,25 @@ impl Rules {
         })
     }
 
-    /// Whether the module `name` may be loaded or unloaded; insmod also passes its `path`
-    pub fn allows_module(&self, name: &str, path: Option<&str>) -> Result<(), String> {
+    /// Whether the module `name` may be unloaded: one `modules.load` names, or of a file it names
+    pub fn allows_module(&self, name: &str) -> Result<(), String> {
         let allowed = self.modules.any == Some(true)
-            || self.modules.load.iter().any(|m| match path {
-                Some(path) => m == path,
-                None => key::module_name(m) == name,
-            });
+            || self
+                .modules
+                .names_and_files()
+                .any(|m| key::module_name(m) == name);
         match allowed {
             true => Ok(()),
-            false => Err(format!("module {} is not allowed", path.unwrap_or(name))),
+            false => Err(format!("module {name} is not allowed")),
         }
     }
+}
+
+const HASH_PREFIX: &str = "sha256:";
+
+/// The hash of a module file's `contents` as `modules.load` names it, `sha256:` and hex
+pub fn module_hash(contents: &[u8]) -> String {
+    format!("{HASH_PREFIX}{}", sys::hex(&Sha256::digest(contents)))
 }
 
 /// The rule of the pattern with the fewest wildcards of those that `matches`
@@ -745,18 +778,8 @@ mod tests {
     fn merges_groups_and_users() {
         let config = parse(EXAMPLE).unwrap();
         let alice = config.rules(&caller("alice", &["ephx", "users", "ephx-drivers"]));
-        assert!(alice.allows_module("ice", None).is_ok());
-        assert!(
-            alice
-                .allows_module("ice", Some("/opt/drivers/ice.ko"))
-                .is_ok()
-        );
-        assert!(
-            alice
-                .allows_module("ice", Some("/opt/drivers/x/ice.ko"))
-                .is_err()
-        );
-        assert!(alice.allows_module("mlx5_core", None).is_err());
+        assert!(alice.allows_module("ice").is_ok());
+        assert!(alice.allows_module("mlx5_core").is_err());
         assert_eq!(
             alice
                 .capabilities
@@ -786,14 +809,9 @@ mod tests {
                 .is_none()
         );
         let bob = config.rules(&caller("bob", &["ephx", "users"]));
-        assert!(bob.allows_module("ice", None).is_err());
+        assert!(bob.allows_module("ice").is_err());
         let carol = config.rules(&caller("carol", &["ephx"]));
-        assert!(carol.allows_module("mlx5_core", None).is_ok());
-        assert!(
-            carol
-                .allows_module("ice", Some("/home/carol/ice.ko"))
-                .is_ok()
-        );
+        assert!(carol.allows_module("mlx5_core").is_ok());
         assert!(
             bob.capabilities
                 .get("xdp-bench")
@@ -863,6 +881,18 @@ mod tests {
             error.contains("users.a") && error.contains("any"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn takes_module_hashes() {
+        let hash = module_hash(b"abc");
+        assert_eq!(
+            hash,
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(parse(&format!("[users.a]\nmodules = {{ load = [\"{hash}\"] }}")).is_ok());
+        let error = parse("[users.a]\nmodules = { load = [\"sha256:BA78\"] }").unwrap_err();
+        assert!(error.contains("64 lowercase hex digits"), "{error}");
     }
 
     #[test]

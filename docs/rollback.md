@@ -49,8 +49,8 @@ next `ephx` call stops what is left of the session, rolls it back, and records i
 ## Replacing a loaded module
 
 A session can swap a driver for a build of its own, `sudo rmmod ice && sudo insmod ./ice.ko`,
-if the policy lists the module in `modules.unload` and allows the build, by `modules.any` or
-a file only root can replace in `modules.load`. Unloading it then journals what loading it again
+if the policy lists the module in `modules.unload` and allows the build, by `modules.any`, its
+hash, or a file only root can replace in `modules.load`. Unloading it then journals what loading it again
 doesn't bring back, and the rollback, after unloading the session's build and loading the
 module again:
 

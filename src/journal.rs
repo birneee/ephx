@@ -130,15 +130,18 @@ impl Session {
     }
 }
 
-/// How undoing a change ended, in the history as `ok`, `unchanged` or `failed: error`
+/// How undoing a change ended, in the history as `ok`, `already undone` or `failed: error`;
+/// stored with `unchanged` for `already undone`
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(into = "String", from = "String")]
 pub enum Outcome {
     Restored,
     /// The old value is back already, or the change was never applied
-    Unchanged,
+    AlreadyUndone,
     Failed(String),
 }
+
+const STORED_ALREADY_UNDONE: &str = "unchanged";
 
 impl Outcome {
     pub fn is_failure(&self) -> bool {
@@ -149,7 +152,7 @@ impl Outcome {
     pub fn kind(&self) -> &'static str {
         match self {
             Outcome::Restored => "ok",
-            Outcome::Unchanged => "unchanged",
+            Outcome::AlreadyUndone => "already undone",
             Outcome::Failed(_) => "failed",
         }
     }
@@ -166,7 +169,10 @@ impl fmt::Display for Outcome {
 
 impl From<Outcome> for String {
     fn from(outcome: Outcome) -> String {
-        outcome.to_string()
+        match outcome {
+            Outcome::AlreadyUndone => STORED_ALREADY_UNDONE.into(),
+            outcome => outcome.to_string(),
+        }
     }
 }
 
@@ -174,7 +180,7 @@ impl From<String> for Outcome {
     fn from(text: String) -> Outcome {
         match text.as_str() {
             "ok" => Outcome::Restored,
-            "unchanged" => Outcome::Unchanged,
+            STORED_ALREADY_UNDONE => Outcome::AlreadyUndone,
             _ => Outcome::Failed(text.strip_prefix("failed: ").unwrap_or(&text).to_owned()),
         }
     }
@@ -243,7 +249,7 @@ pub fn rollback(
         }
         let outcome = match system.read(&change.key) {
             Err(e) => Outcome::Failed(e.to_string()),
-            Ok(current) if current == change.old => Outcome::Unchanged,
+            Ok(current) if current == change.old => Outcome::AlreadyUndone,
             Ok(_) => match system.write(&change.key, &change.old) {
                 Err(e) => Outcome::Failed(e.to_string()),
                 // a write may be accepted and still not restore the old value

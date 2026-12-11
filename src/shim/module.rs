@@ -33,7 +33,7 @@ pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
             let image = key::read_module(io::stdin())?;
             allowed_copy(shim, "module.ko", &image, |hash| {
                 format!(
-                    "the module image of init_module, which has no file the policy could name, is allowed only by its hash {hash} or `modules.any`"
+                    "the module image of init_module, which has no file the policy could name, is allowed only by its hash {hash} or `modules.load.\"*\"`"
                 )
             })?
         }
@@ -58,19 +58,26 @@ pub fn run(shim: &Shim, tool: &str, args: &[String]) -> Result<i32> {
     let mut command = vec!["insmod".to_owned(), path.clone()];
     command.extend(params.iter().cloned());
     let name = shim.host().module_file_name(&path)?;
+    if shim.rules.modules.refuses(&[&name]) {
+        return refuse(format!("module {name} is not allowed"));
+    }
     load_module(shim, &name, Some(&path), command)?;
     Ok(0)
 }
 
-/// The file to load for the file `path`: itself with `modules.any`, or where the policy names
-/// it and root alone can replace it, as then the path tells what is loaded; else, where the
-/// policy names the hash of its decompressed contents, a copy of them
+/// The file to load for the file `path`, unless the policy refuses it: itself with
+/// `modules.load."*"`, or where the policy names it and root alone can replace it, as then
+/// the path tells what is loaded; else, where the policy names the hash of its decompressed
+/// contents, a copy of them
 fn loadable(shim: &Shim, path: &str) -> Result<String> {
     let modules = &shim.rules.modules;
-    if modules.any == Some(true) {
+    if modules.refuses(&[path]) {
+        return refuse(format!("module {path} is not allowed"));
+    }
+    if modules.any() {
         return Ok(path.into());
     }
-    let listed = modules.load.iter().any(|m| m == path);
+    let listed = modules.lists(path);
     let replaceable = match listed {
         true => replaceable_through(path)?,
         false => None,
@@ -82,14 +89,14 @@ fn loadable(shim: &Shim, path: &str) -> Result<String> {
     let name = format!("{}.ko", key::module_name(path));
     allowed_copy(shim, &name, &module, |hash| match replaceable {
         Some(through) => format!(
-            "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, or the hash of a module, {hash} here, and `modules.any` allows any",
+            "{path} could be replaced by someone but root through {}; the policy's `modules.load` names only files that root alone can replace, or the hash of a module, {hash} here, and `modules.load.\"*\"` allows any",
             through.display()
         ),
         None => format!("module {path} is not allowed, by its file or its hash {hash}"),
     })
 }
 
-/// A copy of the decompressed `module`, named `name`, where `modules.any` or the hash of it in
+/// A copy of the decompressed `module`, named `name`, where `modules.load."*"` or the hash of it in
 /// `modules.load` allows it, else the refusal `refused` makes of the hash: below
 /// `MODULE_COPIES`, in a directory named by the hash, where only root can replace it, so that
 /// what is loaded is what was hashed, and which keeps it for the rollback to load again; one
@@ -102,7 +109,7 @@ fn allowed_copy(
 ) -> Result<String> {
     let modules = &shim.rules.modules;
     let hash = config::module_hash(module);
-    if modules.any != Some(true) && !modules.load.contains(&hash) {
+    if modules.refuses(&[&hash]) || !(modules.lists(&hash) || modules.any()) {
         return refuse(refused(&hash));
     }
     let dir = Path::new(MODULE_COPIES).join(hash.replace(':', "-"));
@@ -262,15 +269,9 @@ fn keys_lost_on_unload(
     name: &str,
     users: &[String],
 ) -> Result<Vec<Key>> {
-    if !shim
-        .rules
-        .modules
-        .unload
-        .iter()
-        .any(|module| module == name)
-    {
+    if !shim.rules.modules.allows_unload(name) {
         return refuse(format!(
-            "{name} was loaded before the session, and loading it again would lose the configuration of its devices; the policy's `modules.unload` doesn't list it"
+            "{name} was loaded before the session, and loading it again would lose the configuration of its devices; the policy's `modules.unload` doesn't allow it"
         ));
     }
     let interfaces = key::module_interfaces(name);

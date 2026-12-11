@@ -102,7 +102,11 @@ pub fn confine(cgroup: &Path, uid: u32, interfaces: &[Interface]) -> io::Result<
     // the NAPIs of the interfaces whose rule allows `napi` as they are now, which the session's
     // journal holds, not those of queues added later; all by their interface, for the reports
     let napis = napi::napis(None);
-    let allows_napi = |index| interfaces.iter().any(|i| i.index == index && i.netdev.napi);
+    let allows_napi = |index| {
+        interfaces
+            .iter()
+            .any(|i| i.index == index && i.netdev.settings.napi)
+    };
     for napi in napis.iter().filter(|napi| allows_napi(napi.ifindex)) {
         update(&maps.napis, &napi.id, &1u8)?;
     }

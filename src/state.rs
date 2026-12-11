@@ -35,7 +35,7 @@ impl State {
     pub fn new(config: &Config) -> State {
         State {
             dir: RUN_DIR.into(),
-            history: Log::new(Path::new(LOG_DIR), &config.log),
+            history: Log::new(Path::new(LOG_DIR), &config.session.log),
         }
     }
 

@@ -208,7 +208,7 @@ fn open(
     command: Vec<String>,
 ) -> io::Result<Session> {
     let id = sys::random_hex(4)?;
-    let cgroup = config.cgroup_root.join(&id);
+    let cgroup = config.paths.cgroup_root.join(&id);
     fs::create_dir_all(&cgroup)?;
     let session = Session {
         id,
@@ -360,7 +360,7 @@ fn wait(
 
 /// Stops what is left of the session and rolls back its changes, returning whether all were
 fn end(config: &Config, state: &State, session: Session, crashed: bool) -> io::Result<bool> {
-    let stopped = stop(&session.cgroup, config.stop_timeout);
+    let stopped = stop(&session.cgroup, config.session.stop_timeout);
     let lock = state.lock_journal()?;
     let mut session = state.session()?.unwrap_or(session);
     let log = |session: &Session, event| {
@@ -422,7 +422,7 @@ fn end(config: &Config, state: &State, session: Session, crashed: bool) -> io::R
             return;
         }
         // failures are always logged, the rest within the session's limit
-        if !session.count_event(config.log.max_session_events) && !outcome.is_failure() {
+        if !session.count_event(config.session.log.max_session_events) && !outcome.is_failure() {
             return;
         }
         let command = change.rollback();

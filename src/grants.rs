@@ -134,7 +134,7 @@ impl GrantSocket {
                 reason: reason.clone(),
             },
         };
-        if session.count_event(config.log.max_session_events) {
+        if session.count_event(config.session.log.max_session_events) {
             state.log(&lock, &session, event)?;
         }
         session.store(&state.dir)?;

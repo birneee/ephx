@@ -22,7 +22,7 @@ pub const CONFIG: &str = "/etc/ephx.toml";
 /// Written to `CONFIG` on the first run, when there is no policy yet
 pub const DEFAULT_POLICY: &str = include_str!("../policy.toml");
 /// The format of the policy this ephx reads
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -30,24 +30,55 @@ pub struct Config {
     /// The policy's format, `VERSION`, so that a policy written for another is refused, not
     /// read as something it doesn't mean
     pub version: u32,
-    /// How long leftover processes get between SIGTERM and SIGKILL
-    #[serde(default = "default_stop_timeout", deserialize_with = "duration")]
-    pub stop_timeout: Duration,
     /// Network devices nobody may change, in addition to the default route's and ssh's
     #[serde(default)]
     pub protected_netdevs: Vec<String>,
     #[serde(default)]
-    pub log: Log,
-    /// Where the sessions' cgroups are created
-    #[serde(default = "default_cgroup_root")]
-    pub cgroup_root: PathBuf,
-    /// Absolute paths of the real tools, like `ethtool`, searched in system paths if not given
+    pub session: Session,
     #[serde(default)]
-    pub tools: BTreeMap<String, PathBuf>,
+    pub paths: Paths,
     #[serde(default)]
     pub groups: BTreeMap<String, Rules>,
     #[serde(default)]
     pub users: BTreeMap<String, Rules>,
+}
+
+/// How sessions end and are logged
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct Session {
+    /// How long leftover processes get between SIGTERM and SIGKILL
+    #[serde(deserialize_with = "duration")]
+    pub stop_timeout: Duration,
+    pub log: Log,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            stop_timeout: Duration::from_secs(10),
+            log: Log::default(),
+        }
+    }
+}
+
+/// Where ephx finds what it uses, set by the NixOS module
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct Paths {
+    /// Where the sessions' cgroups are created
+    pub cgroup_root: PathBuf,
+    /// Absolute paths of the real tools, like `ethtool`, searched in system paths if not given
+    pub tools: BTreeMap<String, PathBuf>,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            cgroup_root: "/sys/fs/cgroup/ephx".into(),
+            tools: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -78,10 +109,11 @@ impl Default for Log {
 pub struct Rules {
     /// Below /proc/sys, by name like `net.core.rmem_max`
     pub sysctl: BTreeMap<String, Allowed>,
-    /// Writable files below /sys, `*` matches within one path component
-    pub sysfs: Vec<String>,
-    /// Writable files below /proc but /proc/sys, `*` matches within one path component
-    pub procfs: Vec<String>,
+    /// Whether files below /sys may be written, `*` matches within one path component
+    pub sysfs: BTreeMap<String, bool>,
+    /// Whether files below /proc but /proc/sys may be written, `*` matches within one path
+    /// component
+    pub procfs: BTreeMap<String, bool>,
     /// Network devices, by name or a pattern in which `*` matches anything, and what of them
     /// may change
     pub netdev: BTreeMap<String, Netdev>,
@@ -97,22 +129,62 @@ pub struct Rules {
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Modules {
-    /// By name, by a file only root can replace, or by the hash of a file's contents
-    /// (`module_hash`): loaded with `finit_module`, and unloaded again
-    pub load: Vec<String>,
-    /// Whether any module may be loaded, by name or by any file, and unloaded again:
-    /// effectively root
-    pub any: Option<bool>,
-    /// By name: loaded before the session, and unloaded although its devices lose their
-    /// configuration, as the host configures them again when the rollback loads it again
-    pub unload: Vec<String>,
+    /// Whether a module may be loaded, and unloaded again: by name, by a file only root can
+    /// replace, by the hash of a file's contents (`module_hash`), or `ANY_MODULE` for any,
+    /// by name or by any file, effectively root
+    pub load: BTreeMap<String, bool>,
+    /// Whether a module loaded before the session may be unloaded, by name or `ANY_MODULE`,
+    /// although its devices lose their configuration, as the host configures them again when
+    /// the rollback loads it again
+    pub unload: BTreeMap<String, bool>,
 }
 
+/// The entry of `Modules` for every module, which one of its own overrides
+pub const ANY_MODULE: &str = "*";
+
+/// Allowing a module: its own entry `false` refuses it, else one `true` allows it, else
+/// `ANY_MODULE` decides
 impl Modules {
-    /// The entries of `load` that name a module, or a file, which is named after its module;
-    /// not hashes
+    /// Whether `load` refuses a module known by any of `ids`, its name, file or hash, which
+    /// no other entry overrides
+    pub fn refuses(&self, ids: &[&str]) -> bool {
+        ids.iter().any(|id| self.load.get(*id) == Some(&false))
+    }
+
+    /// Whether `load` allows `id` by an entry of its own
+    pub fn lists(&self, id: &str) -> bool {
+        self.load.get(id) == Some(&true)
+    }
+
+    /// Whether `load` allows modules it has no entry of their own for
+    pub fn any(&self) -> bool {
+        self.lists(ANY_MODULE)
+    }
+
+    /// Whether the module `name` may be loaded by name, and unloaded: by its own entry, a
+    /// file's named after it, or `ANY_MODULE`
+    pub fn allows_name(&self, name: &str) -> bool {
+        !self.refuses(&[name])
+            && (self.lists(name)
+                || self.names_and_files().any(|m| key::module_name(m) == name)
+                || self.any())
+    }
+
+    pub fn allows_unload(&self, name: &str) -> bool {
+        let entry = self
+            .unload
+            .get(name)
+            .or_else(|| self.unload.get(ANY_MODULE));
+        entry == Some(&true)
+    }
+
+    /// The entries of `load` that allow a module by name, or by a file, which is named after
+    /// its module; not hashes
     pub fn names_and_files(&self) -> impl Iterator<Item = &String> {
-        self.load.iter().filter(|m| !m.starts_with(HASH_PREFIX))
+        self.load
+            .iter()
+            .filter(|(m, allowed)| **allowed && *m != ANY_MODULE && !m.starts_with(HASH_PREFIX))
+            .map(|(m, _)| m)
     }
 }
 
@@ -125,12 +197,27 @@ pub struct Rlimits {
     pub memlock: Option<u64>,
 }
 
-/// What may change of a network device, named like the kernel's link attributes and flags
-/// and ethtool's netlink messages
+/// What a session may do with a network device
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Netdev {
+    /// Its settings, each rolled back
+    #[serde(deserialize_with = "all_or_listed")]
+    pub settings: Settings,
+    /// Whether AF_XDP sockets the session hands out may bind to it
+    pub af_xdp: bool,
+    /// Whether XDP programs the session's user loads with a BPF token may attach to it
+    pub xdp: bool,
+}
+
+/// The settings of a network device that may change, named like the kernel's link
+/// attributes and flags and ethtool's netlink messages; `true` for all, `false` for none
+#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Settings {
+    #[serde(deserialize_with = "all_or_listed")]
     pub link: Link,
+    #[serde(deserialize_with = "all_or_listed")]
     pub rings: Rings,
     pub channels: bool,
     pub coalesce: bool,
@@ -138,10 +225,6 @@ pub struct Netdev {
     pub features: bool,
     pub privflags: bool,
     pub fec: bool,
-    /// Whether AF_XDP sockets the session hands out may bind to it
-    pub af_xdp: bool,
-    /// Whether XDP programs the session's user loads with a BPF token may attach to it
-    pub xdp: bool,
     /// Whether ntuple rules may be added, and the session's own deleted
     pub ntuple: bool,
     /// Whether the RSS indirection table and hash key may change, from the default table
@@ -187,21 +270,70 @@ enum LimitValue {
 impl From<LimitValue> for Limit {
     fn from(value: LimitValue) -> Limit {
         match value {
-            LimitValue::Any(true) => Limit(Some([0, u32::MAX])),
+            LimitValue::Any(true) => Limit::ANY,
             LimitValue::Any(false) => Limit(None),
             LimitValue::Range(range) => Limit(Some(range)),
         }
     }
 }
 
+/// A rule of several settings, which `true` allows all of and `false` none of, the default
+trait AllOrListed: Default + serde::de::DeserializeOwned {
+    fn all() -> Self;
+}
+
+impl AllOrListed for Settings {
+    /// Every setting; one ephx adds later joins only if it is rolled back like these
+    fn all() -> Settings {
+        Settings {
+            link: Link::all(),
+            rings: Rings::all(),
+            channels: true,
+            coalesce: true,
+            pause: true,
+            features: true,
+            privflags: true,
+            fec: true,
+            ntuple: true,
+            rss: true,
+            napi: true,
+        }
+    }
+}
+
+impl AllOrListed for Link {
+    fn all() -> Link {
+        Link {
+            mtu: Limit::ANY,
+            txqlen: Limit::ANY,
+            up: true,
+            promisc: true,
+            allmulti: true,
+        }
+    }
+}
+
+impl AllOrListed for Rings {
+    fn all() -> Rings {
+        Rings {
+            rx: Limit::ANY,
+            rx_mini: Limit::ANY,
+            rx_jumbo: Limit::ANY,
+            tx: Limit::ANY,
+        }
+    }
+}
+
 impl Limit {
+    const ANY: Limit = Limit(Some([0, u32::MAX]));
+
     pub fn allows(self, value: &str) -> bool {
         let value = value.trim().parse::<u32>();
         matches!((self.0, value), (Some([min, max]), Ok(n)) if (min..=max).contains(&n))
     }
 }
 
-impl Netdev {
+impl Settings {
     /// Whether the link setting `setting`, of `key::LINK_SETTINGS`, may be set to `value`
     pub fn allows_link(&self, setting: &str, value: &str) -> bool {
         match setting {
@@ -253,20 +385,21 @@ impl Netdev {
 #[derive(Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct BpfToken {
-    pub cmds: Vec<String>,
-    pub maps: Vec<String>,
-    pub progs: Vec<String>,
-    pub attachs: Vec<String>,
+    pub cmds: Option<Vec<String>>,
+    pub maps: Option<Vec<String>>,
+    pub progs: Option<Vec<String>>,
+    pub attachs: Option<Vec<String>>,
 }
 
 impl BpfToken {
-    fn options(&self) -> [(&'static str, &Vec<String>); 4] {
+    fn options(&self) -> [(&'static str, &[String]); 4] {
         [
             ("delegate_cmds", &self.cmds),
             ("delegate_maps", &self.maps),
             ("delegate_progs", &self.progs),
             ("delegate_attachs", &self.attachs),
         ]
+        .map(|(option, values)| (option, values.as_deref().unwrap_or_default()))
     }
 }
 
@@ -308,26 +441,20 @@ impl Allowed {
 
 impl Rules {
     fn merge(&mut self, other: &Rules) {
+        // each entry replaces the earlier one of the same key
         self.sysctl.extend(other.sysctl.clone());
-        let union = |list: &mut Vec<String>, more: &[String]| {
-            for item in more {
-                if !list.contains(item) {
-                    list.push(item.clone());
-                }
-            }
-        };
-        union(&mut self.sysfs, &other.sysfs);
-        union(&mut self.procfs, &other.procfs);
+        self.sysfs.extend(other.sysfs.clone());
+        self.procfs.extend(other.procfs.clone());
         self.netdev.extend(other.netdev.clone());
-        union(&mut self.modules.load, &other.modules.load);
-        union(&mut self.modules.unload, &other.modules.unload);
-        self.modules.any = other.modules.any.or(self.modules.any);
+        self.modules.load.extend(other.modules.load.clone());
+        self.modules.unload.extend(other.modules.unload.clone());
         self.capabilities.extend(other.capabilities.clone());
         self.rlimits.memlock = other.rlimits.memlock.or(self.rlimits.memlock);
-        union(&mut self.bpf_token.cmds, &other.bpf_token.cmds);
-        union(&mut self.bpf_token.maps, &other.bpf_token.maps);
-        union(&mut self.bpf_token.progs, &other.bpf_token.progs);
-        union(&mut self.bpf_token.attachs, &other.bpf_token.attachs);
+        let (token, later) = (&mut self.bpf_token, &other.bpf_token);
+        token.cmds = later.cmds.clone().or(token.cmds.take());
+        token.maps = later.maps.clone().or(token.maps.take());
+        token.progs = later.progs.clone().or(token.progs.take());
+        token.attachs = later.attachs.clone().or(token.attachs.take());
     }
 
     /// Refuses rules that grant what ephx couldn't roll back
@@ -340,7 +467,7 @@ impl Rules {
 
     /// Whether every hash in `modules.load` is one `module_hash` makes
     fn check_modules(&self) -> Result<(), String> {
-        let malformed = self.modules.load.iter().find(|m| {
+        let malformed = self.modules.load.keys().find(|m| {
             m.strip_prefix(HASH_PREFIX).is_some_and(|hex| {
                 hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
@@ -373,8 +500,9 @@ impl Rules {
     /// Whether every file is below its filesystem, and none below /proc/sys, whose files are
     /// sysctls
     fn check_files(&self) -> Result<(), String> {
-        let outside = |list: &[String], root: &str| {
-            list.iter()
+        let outside = |files: &BTreeMap<String, bool>, root: &str| {
+            files
+                .keys()
                 .find(|path| !path.starts_with(root) || path.starts_with("/proc/sys/"))
                 .cloned()
         };
@@ -394,6 +522,7 @@ impl Rules {
             .bpf_token
             .cmds
             .iter()
+            .flatten()
             .find(|cmd| !TOKEN_CMDS.contains(&cmd.as_str()))
         {
             Some(cmd) => Err(format!(
@@ -445,11 +574,12 @@ impl Rules {
         })
     }
 
+    /// Whether `path` may be written: by the pattern with the fewest wildcards that matches it
     pub fn allows_file(&self, path: &str) -> Result<(), String> {
-        let mut patterns = self.sysfs.iter().chain(&self.procfs);
-        match patterns.any(|pattern| matches(pattern, path, '/')) {
-            true => Ok(()),
-            false => Err(format!("writing {path} is not allowed")),
+        let files = self.sysfs.iter().chain(&self.procfs);
+        match most_specific(files, |pattern| matches(pattern, path, '/')) {
+            Some(true) => Ok(()),
+            _ => Err(format!("writing {path} is not allowed")),
         }
     }
 
@@ -461,14 +591,9 @@ impl Rules {
         })
     }
 
-    /// Whether the module `name` may be unloaded: one `modules.load` names, or of a file it names
+    /// Whether the module `name` may be loaded by name, and unloaded, see `Modules::allows_name`
     pub fn allows_module(&self, name: &str) -> Result<(), String> {
-        let allowed = self.modules.any == Some(true)
-            || self
-                .modules
-                .names_and_files()
-                .any(|m| key::module_name(m) == name);
-        match allowed {
+        match self.modules.allows_name(name) {
             true => Ok(()),
             false => Err(format!("module {name} is not allowed")),
         }
@@ -483,9 +608,12 @@ pub fn module_hash(contents: &[u8]) -> String {
 }
 
 /// The rule of the pattern with the fewest wildcards of those that `matches`
-fn most_specific<T>(rules: &BTreeMap<String, T>, matches: impl Fn(&str) -> bool) -> Option<&T> {
+fn most_specific<'a, T>(
+    rules: impl IntoIterator<Item = (&'a String, &'a T)>,
+    matches: impl Fn(&str) -> bool,
+) -> Option<&'a T> {
     rules
-        .iter()
+        .into_iter()
         .filter(|(pattern, _)| matches(pattern))
         .min_by_key(|(pattern, _)| pattern.matches('*').count())
         .map(|(_, rule)| rule)
@@ -579,9 +707,9 @@ impl Config {
             ));
         }
         let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
-        if config.stop_timeout > MAX_STOP_TIMEOUT {
+        if config.session.stop_timeout > MAX_STOP_TIMEOUT {
             return Err(format!(
-                "stop_timeout must be at most {MAX_STOP_TIMEOUT:?}, the session's end waits that long"
+                "session.stop_timeout must be at most {MAX_STOP_TIMEOUT:?}, the session's end waits that long"
             ));
         }
         let rule_sets = config
@@ -626,7 +754,7 @@ impl Config {
 
     /// The real `tool`, configured or found in the system paths
     pub fn tool(&self, name: &str) -> PathBuf {
-        if let Some(path) = self.tools.get(name) {
+        if let Some(path) = self.paths.tools.get(name) {
             return path.clone();
         }
         [
@@ -644,14 +772,6 @@ impl Config {
 }
 
 const MAX_STOP_TIMEOUT: Duration = Duration::from_secs(3600);
-
-fn default_stop_timeout() -> Duration {
-    Duration::from_secs(10)
-}
-
-fn default_cgroup_root() -> PathBuf {
-    "/sys/fs/cgroup/ephx".into()
-}
 
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
@@ -681,6 +801,18 @@ fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
 
 fn optional_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     size(deserializer).map(Some)
+}
+
+/// `true`, `false`, or the table of what is allowed
+fn all_or_listed<'de, D: Deserializer<'de>, T: AllOrListed>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    // a table's errors come from its own fields, which an untagged enum would hide
+    match toml::Value::deserialize(deserializer)? {
+        toml::Value::Boolean(true) => Ok(T::all()),
+        toml::Value::Boolean(false) => Ok(T::default()),
+        table => T::deserialize(table).map_err(serde::de::Error::custom),
+    }
 }
 
 fn split_unit(text: &str) -> (&str, &str) {
@@ -726,26 +858,25 @@ mod tests {
     }
 
     const EXAMPLE: &str = r#"
-        stop_timeout = "3s"
         protected_netdevs = ["eno1"]
-        log = { max_size = "1M", keep = 2 }
+        session = { stop_timeout = "3s", log = { max_size = "1M", keep = 2 } }
 
         [groups.ephx]
         sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.ipv4.tcp_rmem" = [4096, 268435456], "kernel.perf_event_paranoid" = ["-1", "2"] }
-        sysfs = ["/sys/class/net/ens1f0/queues/rx-*/rps_cpus"]
-        procfs = ["/proc/irq/*/smp_affinity_list"]
+        sysfs = { "/sys/class/net/ens1f0/queues/rx-*/rps_cpus" = true }
+        procfs = { "/proc/irq/*/smp_affinity_list" = true }
         capabilities = { perf = ["perfmon"] }
 
-        [groups.ephx.netdev."ens1f*"]
+        [groups.ephx.netdev."ens1f*".settings]
         link = { mtu = [1280, 9000], up = true }
         rings = { rx = [64, 8192], tx = true }
         channels = true
 
-        [groups.ephx.netdev.ens1f1]
+        [groups.ephx.netdev.ens1f1.settings]
         pause = true
 
         [groups.ephx-drivers]
-        modules = { load = ["ice", "/opt/drivers/ice.ko"], unload = ["ice"] }
+        modules = { load = { ice = true, "/opt/drivers/ice.ko" = true }, unload = { ice = true } }
         capabilities = { "xdp-bench" = ["net_raw"] }
         rlimits = { memlock = "64M" }
 
@@ -753,7 +884,7 @@ mod tests {
         sysctl = { "net.core.rmem_max" = false }
 
         [users.carol]
-        modules = { any = true }
+        modules.load."*" = true
     "#;
 
     fn caller(user: &str, groups: &[&str]) -> Caller {
@@ -766,16 +897,16 @@ mod tests {
     #[test]
     fn parses_settings() {
         let config = parse(EXAMPLE).unwrap();
-        assert_eq!(config.stop_timeout, Duration::from_secs(3));
-        assert_eq!(config.log.max_size, 1 << 20);
-        assert_eq!(config.log.keep, 2);
-        assert_eq!(config.log.max_session_events, 10_000);
+        assert_eq!(config.session.stop_timeout, Duration::from_secs(3));
+        assert_eq!(config.session.log.max_size, 1 << 20);
+        assert_eq!(config.session.log.keep, 2);
+        assert_eq!(config.session.log.max_session_events, 10_000);
         assert!(parse("bogus = 1").is_err());
-        assert!(Config::parse("version = 1").is_ok());
+        assert!(Config::parse("version = 2").is_ok());
         assert!(
-            Config::parse("version = 2")
+            Config::parse("version = 1")
                 .unwrap_err()
-                .contains("is of version 2")
+                .contains("is of version 1")
         );
         assert!(
             Config::parse("stop_timeout = \"3s\"")
@@ -902,14 +1033,50 @@ mod tests {
     }
 
     #[test]
+    fn takes_back_what_a_group_allowed() {
+        let config = parse(
+            r#"
+            [groups.ephx]
+            sysfs = { "/sys/class/net/*/queues/rx-*/rps_cpus" = true }
+            modules = { load = { "*" = true }, unload = { ice = true } }
+            bpf_token = { cmds = ["prog_load"], progs = ["xdp"] }
+            [users.bob]
+            sysfs = { "/sys/class/net/eth0/queues/rx-*/rps_cpus" = false }
+            modules = { load = { ice = false }, unload = { ice = false } }
+            bpf_token = { progs = [] }
+            "#,
+        )
+        .unwrap();
+        let rps = |dev: &str| format!("/sys/class/net/{dev}/queues/rx-0/rps_cpus");
+        let alice = config.rules(&caller("alice", &["ephx"]));
+        assert!(alice.allows_file(&rps("eth0")).is_ok());
+        assert!(alice.allows_module("ice").is_ok() && alice.modules.allows_unload("ice"));
+        assert!(alice.modules.any() && !alice.modules.refuses(&["/home/alice/own.ko"]));
+        let bob = config.rules(&caller("bob", &["ephx"]));
+        assert!(bob.allows_file(&rps("eth0")).is_err() && bob.allows_file(&rps("eth1")).is_ok());
+        assert!(bob.allows_module("ice").is_err() && bob.allows_module("dummy").is_ok());
+        assert!(bob.modules.refuses(&["/opt/x.ko", "ice"]) && !bob.modules.allows_unload("ice"));
+        let option = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            bob.permissions().delegate,
+            [option("delegate_cmds", "prog_load")]
+        );
+    }
+
+    #[test]
     fn takes_module_hashes() {
         let hash = module_hash(b"abc");
         assert_eq!(
             hash,
             "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert!(parse(&format!("[users.a]\nmodules = {{ load = [\"{hash}\"] }}")).is_ok());
-        let error = parse("[users.a]\nmodules = { load = [\"sha256:BA78\"] }").unwrap_err();
+        assert!(
+            parse(&format!(
+                "[users.a]\nmodules.load = {{ \"{hash}\" = true }}"
+            ))
+            .is_ok()
+        );
+        let error = parse("[users.a]\nmodules.load = { \"sha256:BA78\" = true }").unwrap_err();
         assert!(error.contains("64 lowercase hex digits"), "{error}");
     }
 
@@ -999,7 +1166,7 @@ mod tests {
     #[test]
     fn matches_netdevs_by_the_most_specific_pattern() {
         let rules = parse(EXAMPLE).unwrap().rules(&caller("alice", &["ephx"]));
-        let ens1f0 = rules.netdev("ens1f0").unwrap();
+        let ens1f0 = &rules.netdev("ens1f0").unwrap().settings;
         assert!(ens1f0.allows_link("mtu", "9000") && !ens1f0.allows_link("mtu", "1000"));
         assert!(ens1f0.allows_link("up", "off") && !ens1f0.allows_link("promisc", "on"));
         assert!(!ens1f0.allows_link("txqlen", "500"));
@@ -1007,16 +1174,46 @@ mod tests {
         assert!(ens1f0.ring("tx").allows("16384") && !ens1f0.ring("rx-mini").allows("0"));
         assert!(ens1f0.allows(key::Ethtool::Channels) && !ens1f0.allows(key::Ethtool::Pause));
         // the exact name decides, not merged with the pattern
-        let ens1f1 = rules.netdev("ens1f1").unwrap();
+        let ens1f1 = &rules.netdev("ens1f1").unwrap().settings;
         assert!(ens1f1.allows(key::Ethtool::Pause) && !ens1f1.allows(key::Ethtool::Rings));
         assert!(rules.netdev("eno1").is_none());
-        assert!(parse("[users.a.netdev.x]\nlink = { mtu = \"big\" }").is_err());
+        assert!(parse("[users.a.netdev.x.settings]\nlink = { mtu = \"big\" }").is_err());
+    }
+
+    #[test]
+    fn takes_true_and_false_for_settings() {
+        let config = parse(
+            r#"
+            [groups.a.netdev]
+            x = { settings = true, xdp = true }
+            y = { settings = true }
+            [groups.b.netdev]
+            y = { settings = false }
+            z = { settings = { link = true, rings = false, channels = true } }
+            "#,
+        )
+        .unwrap();
+        let rules = config.rules(&caller("u", &["a", "b"]));
+        let x = rules.netdev("x").unwrap();
+        let settings = &x.settings;
+        assert!(settings.allows_link("mtu", "65535") && settings.allows_link("promisc", "on"));
+        assert!(settings.ring("rx-jumbo").allows("4096") && settings.napi && settings.fec);
+        assert!(x.xdp && !x.af_xdp);
+        assert_eq!(rules.netdev("y").unwrap(), &Netdev::default());
+        let z = &rules.netdev("z").unwrap().settings;
+        assert!(z.allows_link("txqlen", "1000") && !z.ring("rx").allows("1024") && !z.pause);
+        let typo = parse("[users.a.netdev.x]\nsettings = { chanels = true }").unwrap_err();
+        assert!(typo.contains("chanels"), "{typo}");
+        // the settings are no longer beside af_xdp and xdp
+        assert!(parse("[users.a.netdev.x]\nchannels = true").is_err());
+        assert!(parse("[users.a.netdev]\nx = true").is_err());
+        assert!(parse("[users.a.netdev.x]\nsettings = 1").is_err());
     }
 
     #[test]
     fn keeps_files_on_their_filesystems() {
-        assert!(parse("[users.a]\nsysfs = [\"/proc/irq/1/smp_affinity\"]").is_err());
-        assert!(parse("[users.a]\nprocfs = [\"/proc/sys/net/core/rmem_max\"]").is_err());
+        assert!(parse("[users.a]\nsysfs = { \"/proc/irq/1/smp_affinity\" = true }").is_err());
+        assert!(parse("[users.a]\nprocfs = { \"/proc/sys/net/core/rmem_max\" = true }").is_err());
         let rules = parse(EXAMPLE).unwrap().rules(&caller("alice", &["ephx"]));
         assert!(rules.allows_file("/proc/irq/24/smp_affinity_list").is_ok());
     }

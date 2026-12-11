@@ -199,13 +199,15 @@ pkgs.testers.runNixOSTest {
       programs.ephx = {
         enable = true;
         settings = {
-          version = 1;
-          stop_timeout = "2s";
+          version = 2;
           protected_netdevs = [ "eth1" ];
-          log = {
-            max_size = "8K";
-            keep = 1;
-            max_session_events = 30;
+          session = {
+            stop_timeout = "2s";
+            log = {
+              max_size = "8K";
+              keep = 1;
+              max_session_events = 30;
+            };
           };
           groups.ephx = {
             sysctl = {
@@ -228,40 +230,51 @@ pkgs.testers.runNixOSTest {
               ];
             };
             modules = {
-              load = [
-                "dummy"
-                "e1000e"
-                "/opt/drivers/patched.ko.xz"
+              load = {
+                dummy = true;
+                e1000e = true;
+                "/opt/drivers/patched.ko.xz" = true;
                 # allowed, but alice could replace it
-                "/home/alice/own.ko.xz"
+                "/home/alice/own.ko.xz" = true;
                 # the out-of-tree module, wherever it is
-                "sha256:${builtins.hashFile "sha256" "${ownModule}/own.ko"}"
-              ];
-              unload = [ "e1000e" ];
+                "sha256:${builtins.hashFile "sha256" "${ownModule}/own.ko"}" = true;
+              };
+              unload.e1000e = true;
             };
-            sysfs = [
-              "/sys/class/net/lo/queues/rx-0/rps_cpus"
+            sysfs = {
+              "/sys/class/net/lo/queues/rx-0/rps_cpus" = true;
               # allowed, but an alias of a file with side effects
-              "/sys/bus/cpu/devices/cpu*/online"
-              "/sys/kernel/mm/transparent_hugepage/enabled"
-            ];
-            procfs = [
-              "/proc/irq/*/smp_affinity_list"
+              "/sys/bus/cpu/devices/cpu*/online" = true;
+              "/sys/kernel/mm/transparent_hugepage/enabled" = true;
+            };
+            procfs = {
+              "/proc/irq/*/smp_affinity_list" = true;
               # allowed, but a path out of /proc
-              "/proc/*/root/tmp/ephx-target"
-            ];
+              "/proc/*/root/tmp/ephx-target" = true;
+            };
             netdev =
               let
                 everything = {
-                  link = {
-                    mtu = true;
-                    txqlen = true;
-                    up = true;
-                    promisc = true;
-                    allmulti = true;
-                  };
+                  settings = true;
+                  af_xdp = true;
+                  xdp = true;
+                };
+              in
+              {
+                # protected, so nothing anyway
+                eth1 = everything;
+                lo = everything;
+                # no XDP, which only lo takes
+                "dummy*".settings = true;
+                rss0.settings = true;
+                # rx rings only up to 2048, which e1000e would take up to 4096
+                eth2.settings = {
+                  link = true;
                   rings = {
-                    rx = true;
+                    rx = [
+                      64
+                      2048
+                    ];
                     tx = true;
                   };
                   channels = true;
@@ -270,28 +283,9 @@ pkgs.testers.runNixOSTest {
                   features = true;
                   privflags = true;
                   fec = true;
-                  af_xdp = true;
-                  xdp = true;
                   ntuple = true;
                   rss = true;
                   napi = true;
-                };
-              in
-              {
-                # protected, so nothing anyway
-                eth1 = everything;
-                lo = everything;
-                "dummy*" = everything;
-                rss0 = everything;
-                # rx rings only up to 2048, which e1000e would take up to 4096
-                eth2 = everything // {
-                  rings = {
-                    rx = [
-                      64
-                      2048
-                    ];
-                    tx = true;
-                  };
                 };
               };
             capabilities.perf = [ "perfmon" ];
@@ -307,11 +301,18 @@ pkgs.testers.runNixOSTest {
               attachs = [ "xdp" ];
             };
           };
-          users.bob.modules.any = true;
-          users.carol.sysctl."net.core.rmem_max" = [
-            4096
-            268435456
-          ];
+          users.bob.modules.load."*" = true;
+          users.carol = {
+            sysctl."net.core.rmem_max" = [
+              4096
+              268435456
+            ];
+            # any module but dummy, however it is loaded
+            modules.load = {
+              "*" = true;
+              dummy = false;
+            };
+          };
         };
       };
       users.users.alice = {
@@ -484,7 +485,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("! grep -q /run/ephx/root /proc/self/mountinfo")
         machine.fail(f"test -e {hello}")
         # a module of the store is loaded from where it is on the host, which the user could
-        # replace, so only with `modules.any`
+        # replace, so only with `modules.load."*"`
         host_module = machine.succeed("modinfo -n dummy").strip()
         module = "/nix/store/" + "b" * 32 + "-dummy/" + host_module.rsplit("/", 1)[1]
         script = f"insmod {module} && grep -c '^dummy ' /proc/modules"
@@ -541,7 +542,7 @@ pkgs.testers.runNixOSTest {
         bare = "/opt/bare"
         machine.succeed(f"install -D -m 755 ${pkgs.pkgsStatic.busybox}/bin/busybox {bare}/busybox && ln -s busybox {bare}/sh")
         machine.succeed(f"install -o root -g root -m 4755 ${package}/bin/ephx {bare}/ephx")
-        policy = 'version = 1\n[groups.ephx]\nsysctl = { "net.core.rmem_max" = [4096, 268435456] }\n'
+        policy = 'version = 2\n[groups.ephx]\nsysctl = { "net.core.rmem_max" = [4096, 268435456] }\n'
         machine.succeed(f"printf %s {shlex.quote(policy)} > {bare}/ephx.toml")
         busybox = "/nix/store/" + "c" * 32 + "-busybox/bin/busybox"
         machine.succeed(as_user("alice", f"mkdir -p ~/bare{busybox.rsplit('/', 1)[0]}"))
@@ -559,12 +560,17 @@ pkgs.testers.runNixOSTest {
         assert sysctl("net.core.rmem_max") == rmem
         assert "write(/proc/sys/net/core/rmem_max, 8388608)" in machine.succeed(as_user("alice", "ephx history -n 1"))
 
-    with subtest("a module built out of tree loads with modules.any, and is unloaded again"):
+    with subtest("a module built out of tree loads where any module may, and is unloaded again"):
         machine.succeed("install -o bob ${ownModule}/own.ko /home/bob/own.ko")
         out = machine.succeed(as_user("bob", "ephx -c sh -c 'insmod ~/own.ko && grep -c \"^own \" /proc/modules'"))
         assert out.strip() == "1", out
         machine.fail("grep -q '^own ' /proc/modules")
         assert "finit_module: insmod /home/bob/own.ko" in machine.succeed(as_user("bob", "ephx history -n 1"))
+        # its own false refuses dummy, by the name its file holds, also copied elsewhere
+        machine.succeed("install -o carol $(modinfo -n dummy) /home/carol/renamed.ko.xz")
+        for module in ["$(modinfo -n dummy)", "~/renamed.ko.xz"]:
+            status, out = machine.execute(as_user("carol", f"ephx -c insmod {module} 2>&1"))
+            assert status != 0 and "module dummy is not allowed" in out, out
         # without it, a file must be listed, also one only root could have put there, as in the
         # sticky /tmp
         machine.succeed("install $(modinfo -n dummy) /tmp/dummy.ko.xz")
@@ -1068,7 +1074,7 @@ pkgs.testers.runNixOSTest {
 
     # before the last, which replaces the policy anyway
     with subtest("without a netdev rule, which confines what it hands out, the socket hands out nothing"):
-        policy = 'version = 1\n[groups.ephx]\nbpf_token = { cmds = ["prog_load"], progs = ["xdp"] }\n'
+        policy = 'version = 2\n[groups.ephx]\nbpf_token = { cmds = ["prog_load"], progs = ["xdp"] }\n'
         machine.succeed(f"rm /etc/ephx.toml && printf %s {shlex.quote(policy)} > /etc/ephx.toml")
         status, out = machine.execute(as_user("alice", "ephx -c ephx check 2>&1"))
         assert status != 0 and "needs the kernel's BPF LSM and a netdev rule" in out, out

@@ -9,7 +9,7 @@ let
   cfg = config.programs.ephx;
   format = pkgs.formats.toml { };
   settings = lib.recursiveUpdate {
-    tools = {
+    paths.tools = {
       sysctl = lib.getExe' pkgs.procps "sysctl";
       ethtool = lib.getExe pkgs.ethtool;
       ip = lib.getExe' pkgs.iproute2 "ip";
@@ -47,8 +47,8 @@ in
         message = "ephx needs the BPF LSM, which security.lsm lacks";
       }
       {
-        assertion = (cfg.settings.version or null) == 1;
-        message = "programs.ephx.settings.version must be 1, the policy format this ephx reads, see its docs/policy.md";
+        assertion = (cfg.settings.version or null) == 2;
+        message = "programs.ephx.settings.version must be 2, the policy format this ephx reads, see its docs/policy.md";
       }
     ];
     users.groups.${cfg.group} = { };

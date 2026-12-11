@@ -40,7 +40,7 @@ fn rule_key(dev: &str, location: u32) -> Key {
 }
 
 fn insert(shim: &Shim, dev: &str, rule: &str) -> Result<()> {
-    shim.check_netdev(dev, "ntuple", |netdev| netdev.ntuple)?;
+    shim.check_netdev(dev, "ntuple", |settings| settings.ntuple)?;
     let mut rule = steering::unhex(rule)?;
     if rule.len() != steering::RULE_LEN {
         return refuse("not an ntuple rule");
@@ -65,7 +65,7 @@ fn insert(shim: &Shim, dev: &str, rule: &str) -> Result<()> {
 }
 
 fn delete(shim: &Shim, dev: &str, location: u32) -> Result<()> {
-    shim.check_netdev(dev, "ntuple", |netdev| netdev.ntuple)?;
+    shim.check_netdev(dev, "ntuple", |settings| settings.ntuple)?;
     let key = rule_key(dev, location);
     if !netdev::added_by_session(&key, &shim.session()?.changes) {
         return refuse(format!(
@@ -78,7 +78,7 @@ fn delete(shim: &Shim, dev: &str, location: u32) -> Result<()> {
 /// Sets the RSS `settings` of `dev`, names and values in turn, journaling all of its RSS, which
 /// a driver may change along; from the table the rollback restores
 fn rss(shim: &Shim, dev: &str, settings: &[String]) -> Result<()> {
-    shim.check_netdev(dev, "rss", |netdev| netdev.rss)?;
+    shim.check_netdev(dev, "rss", |settings| settings.rss)?;
     let mut host = shim.host();
     if !netdev::rss_was_default(&mut host, dev, &shim.session()?.changes) {
         return refuse(format!(

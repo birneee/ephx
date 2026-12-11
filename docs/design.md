@@ -29,11 +29,11 @@ If the machine is busy, ephx exits with code 75 (`EX_TEMPFAIL`):
 1. Takes the machine lock (`/run/ephx/lock`, an OFD lock without waiting). If that fails, it prints the holder from `session.json` and exits with 75.
 2. Garbage-collects a leftover session, if any (see below).
 3. Calls `setresuid(0,0,0)` so the user can't signal it, and marks inherited fds close-on-exec. The terminal's SIGINT/SIGQUIT reach the experiment; the guardian blocks them. SIGHUP/SIGTERM are forwarded.
-4. Creates the cgroup `<cgroup_root>/<id>` and writes `session.json`: user, uid, guardian pid, boot_id, start time, command, cgroup, empty journal.
+4. Creates the cgroup `<paths.cgroup_root>/<id>` and writes `session.json`: user, uid, guardian pid, boot_id, start time, command, cgroup, empty journal.
 5. Forks bash or the command into the cgroup as the user, with the user's environment, `EPHX_SESSION=<id>`, and a mount namespace of its own (see the namespace below).
 6. Waits until it exits, then ends the session:
    1. freezes the cgroup, sends `SIGTERM` and `SIGCONT` to every process left, and thaws it
-   2. after `stop_timeout`, runs `cgroup.kill`
+   2. after `session.stop_timeout`, runs `cgroup.kill`
    3. checks every journaled key: if the current value isn't the one the session set last, even if it is the original again, the key is left alone and the session is `failed`
    4. restores the other keys in reverse order
    5. appends to the history, removes `session.json` and the cgroup
@@ -83,7 +83,7 @@ Each record also carries the time, the session id and the user. Read-only passth
 
 **Namespace** (`src/namespace.rs`). The experiment's child enters a mount namespace of its own in `pre_exec`, as root, whose mounts are slaves of the host's: the host's mounts reach the session, the session's never the host, and the namespace ends with the session's processes. In it, a tmpfs at `/run/ephx/programs` holds a copy of the guardian's program, setuid root and executable only by the caller's group (on NixOS, the guardian runs the store's program, which the wrapper execs). Run by its own path, the copy refuses everything but these two roles: in a session with a chroot store, root running a tool there would load the libraries the store adds below the host's store paths. That copy is mounted, read-only, over:
 - **`sudo`**, wherever it is of a fixed list of system paths, with `nosuid`: it runs as the caller with the capabilities the experiment has, recognises itself by the name of `/proc/self/exe`, strips sudo's options, gives up whatever a setuid bit gave it (none there, but a hard link named `sudo` to the setuid program would have it), and execs the command, so `sudo X` behaves exactly like `X`, also by an absolute path. `sudo -v`/`-k` succeed without a command. `-i`, `-s`, `-e`, `-l` and `-u` someone other than root are refused. Nothing ever runs as real root.
-- **commands with capabilities** (`perf`, or anything the policy names): a name resolves where the system's tools are (`tools`, then the system's bin directories), never through the user's PATH; a path must be listed exactly; both resolved as the caller, to an executable file, which the guardian holds open: in its namespace the child mounts over the path only if it still is that file, by its descriptor (`open_tree`, `move_mount`), so a path the caller swaps meanwhile is never mounted over. The original is first mounted at `/run/ephx/programs/<its path, escaped>`. Run by any path, the setuid copy finds `/proc/self/exe`, the original's path, kept there, checks that the caller is in the session's cgroup with the session's uid and the guardian alive, and runs the kept original as the user with the policy's ambient caps, logging an `exec` event. A wrapper script works too, as the caps are ambient.
+- **commands with capabilities** (`perf`, or anything the policy names): a name resolves where the system's tools are (`paths.tools`, then the system's bin directories), never through the user's PATH; a path must be listed exactly; both resolved as the caller, to an executable file, which the guardian holds open: in its namespace the child mounts over the path only if it still is that file, by its descriptor (`open_tree`, `move_mount`), so a path the caller swaps meanwhile is never mounted over. The original is first mounted at `/run/ephx/programs/<its path, escaped>`. Run by any path, the setuid copy finds `/proc/self/exe`, the original's path, kept there, checks that the caller is in the session's cgroup with the session's uid and the guardian alive, and runs the kept original as the user with the policy's ambient caps, logging an `exec` event. A wrapper script works too, as the caps are ambient.
 
 Nothing goes through `PATH`, and no file outside the namespace changes.
 
@@ -107,7 +107,7 @@ Only the BPF commands whose objects end with their descriptors can be delegated 
 
 **ethtool's ioctl** (`ethtool.rs`, `key::steering`). ntuple rules have no netlink request, and ethtool sets RSS by `SIOCETHTOOL` too (6.19 does), so the guardian copies `ETHTOOL_SRXCLSRLINS`, `_SRXCLSRLDEL`, `_SRSSH` and `_SRXFHINDIR` from the caller's memory and runs the `ethtool` shim with what they set: a rule (`struct ethtool_rx_flow_spec`, in hex) or RSS settings. Emulating on the copy is safe where continuing isn't: the kernel would read the arguments again, after any check. The shim checks the device's `ntuple` or `rss`, picks the first free location for a rule asked for at none, as ethtool does for drivers that can't, refuses a location holding a rule from before the session, and journals and applies the keys: `Key::NtupleRule` by device and location, `absent` before and after the rollback, which deletes it, and RSS as `Key::Ethtool` of the group `rss` per setting, written alone by `ETHTOOL_SRSSH`. An insert prints the location; the guardian writes it into the caller's rule (`process_vm_writev`) before answering, so ethtool shows the rule's ID. Every other ethtool command continues: queries need no privilege, and the kernel refuses the rest, as the BPF programs refuse the capability for ioctls (see [netlink](#netlink)).
 
-**Modules** (`modules.rs`, `shim::module`). kmod makes `finit_module` for a module that is plain or compressed in the kernel's format (`/sys/module/compression`), and decompresses one in another format itself for `init_module`. The guardian maps `finit_module` to `insmod PATH`, and `init_module` to `insmod -` with the image it copied on the shim's stdin, which is a memfd, so filling it never waits. An image has no path, so only `modules.any` or its hash allows it, never its name, which whoever built it chose. A hash covers the decompressed module, so it is the same whatever the format: the shim decompresses a file itself (xz, zstd, gzip), up to 256 MiB, and loads what it hashed from a copy only root can replace in `/run/ephx/modules`.
+**Modules** (`modules.rs`, `shim::module`). kmod makes `finit_module` for a module that is plain or compressed in the kernel's format (`/sys/module/compression`), and decompresses one in another format itself for `init_module`. The guardian maps `finit_module` to `insmod PATH`, and `init_module` to `insmod -` with the image it copied on the shim's stdin, which is a memfd, so filling it never waits. An image has no path, so only `modules.load."*"` or its hash allows it, never its name, which whoever built it chose. A hash covers the decompressed module, so it is the same whatever the format: the shim decompresses a file itself (xz, zstd, gzip), up to 256 MiB, and loads what it hashed from a copy only root can replace in `/run/ephx/modules`.
 
 Interception is a convenience, not a boundary: whatever continues, the kernel still refuses what the caller may not do. Other architectures' calls (i386 compat) are allowed for that reason.
 
@@ -141,33 +141,32 @@ The programs can't journal before a request is applied, so the guardian journals
 
 ## Policy: `/etc/ephx.toml` (generated by the NixOS module, or written from `policy.toml` on the first run)
 ```toml
-version = 1
-stop_timeout = "10s"
+version = 2
 protected_netdevs = ["eno1"]
-log = { max_size = "10M", keep = 5, max_session_events = 10000 }
-# tools = { ethtool = "/nix/store/…/bin/ethtool", … } are set by the NixOS module;
-# cgroup_root defaults to "/sys/fs/cgroup/ephx"
+session = { stop_timeout = "10s", log = { max_size = "10M", keep = 5, max_session_events = 10000 } }
+# paths = { tools = { ethtool = "/nix/store/…/bin/ethtool", … } } are set by the NixOS module;
+# paths.cgroup_root defaults to "/sys/fs/cgroup/ephx"
 
-[groups.ephx]                            # every member of the ephx group
+[groups.ephx]                            # the members of the group ephx
 sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.core.wmem_max" = [4096, 268435456] }
-sysfs = ["/sys/class/net/ens1f0/queues/rx-*/rps_cpus"]   # `*` matches within one component
+sysfs = { "/sys/class/net/ens1f0/queues/rx-*/rps_cpus" = true }   # `*` matches within one component
 capabilities = { perf = ["perfmon"] }
 
-[groups.ephx.netdev."ens1f*"]            # network devices, by name or pattern
+[groups.ephx.netdev."ens1f*".settings]   # network devices, by name or pattern
 link = { mtu = [1280, 9000], txqlen = true, up = true, promisc = true, allmulti = true }
 rings = { rx = [64, 8192], tx = [64, 8192] }
 channels = true
 coalesce = true
 
 [groups.ephx-drivers]                    # opt-in: effectively root
-modules = { load = ["ice", "/home/alice/ice.ko"], unload = ["ice"] }   # names, or files
+modules = { load = { ice = true, "/opt/drivers/ice.ko" = true }, unload = { ice = true } }   # names, or files
 capabilities = { "/home/alice/xdp-bench" = ["net_raw"] }   # only perfmon and net_raw, see CONTRIBUTING.md
 rlimits = { memlock = "1G" }             # RLIMIT_MEMLOCK of the session's processes
 
 [users.bob]
 sysctl = { "net.core.rmem_max" = false } # takes back what groups.ephx allows
 ```
-Sysctl values are allowed by a range (applied to every number of a value like `4096 131072 6291456`), a list of values, or `true` for any. Rules merge the user's groups in name order, then the user.
+Every rule maps a name or pattern to `true`, `false` or a limit: for sysctls a range (applied to every number of a value like `4096 131072 6291456`) or a list of values. Rules merge the user's groups in name order, then the user; a later entry replaces an earlier one with the same key, and the matching pattern with the fewest `*` decides.
 
 ## Layout
 One crate with its own flake, a static (musl) build, and dependencies kept small (`libc`, `serde`, `serde_json`, `toml`).

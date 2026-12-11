@@ -132,8 +132,9 @@ The rollback (`journal::rollback`) then reads each other key in reverse order an
 Interfaces are changed by the real tools and programs, which the BPF programs confine
 (`bpf/session.bpf.c`):
 
-1. Name it in the policy's `config::Netdev`, as the kernel names it, and give it a flag or a
-   range in `struct device`, filled in by `lsm::Allowed::of`.
+1. Name it in the policy's `config::Settings`, as the kernel names it, and in
+   `Settings::all`, and give it a flag or a range in `struct device`, filled in by
+   `lsm::Allowed::of`.
 2. Allow the request's attributes in `link_allowed` or `ethtool_allowed`, only for settings
    ephx reads back and restores, and
    only as far as the device's `struct device` allows.

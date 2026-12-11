@@ -105,14 +105,14 @@ with the number of requests the session refused.
 A policy says who may change what:
 
 ```toml
-version = 1
+version = 2
 protected_netdevs = ["eno1"]
 
 [groups.ephx]                  # the members of the group ephx
 sysctl = { "net.core.rmem_max" = [4096, 268435456] }
 capabilities = { perf = ["perfmon"] }
 
-[groups.ephx.netdev.ens1f0]
+[groups.ephx.netdev.ens1f0.settings]
 link = { mtu = [1280, 9000], up = true }
 rings = { rx = [64, 8192], tx = [64, 8192] }
 ```

@@ -4,7 +4,7 @@
 
 use super::{Error, Result, Shim, refuse};
 use crate::{
-    config::Netdev,
+    config::Settings,
     history::Event,
     key::{self, Ethtool, Key},
     lsm::Request,
@@ -43,7 +43,7 @@ fn refusal(shim: &Shim, request: &Request) -> String {
     if request.call.starts_with("NETDEV_CMD_NAPI_SET") {
         let checked = request.dev.as_deref().map(|dev| {
             shim.check_unprotected(dev)
-                .and_then(|()| shim.check_netdev(dev, "napi", |netdev| netdev.napi))
+                .and_then(|()| shim.check_netdev(dev, "napi", |settings| settings.napi))
         });
         return match checked {
             Some(Err(Error::Refused(reason))) => reason,
@@ -69,8 +69,8 @@ fn refusal(shim: &Shim, request: &Request) -> String {
         })
     });
     let denied = match (link, group) {
-        (true, _) => denied_link(netdev, request),
-        (false, Some(group)) => denied_ethtool(netdev, group, request),
+        (true, _) => denied_link(&netdev.settings, request),
+        (false, Some(group)) => denied_ethtool(&netdev.settings, group, request),
         (false, None) => return generic,
     };
     if let Some(denied) = denied {
@@ -97,20 +97,20 @@ fn refusal(shim: &Shim, request: &Request) -> String {
     }
 }
 
-/// The first setting of a link request `netdev` doesn't allow
-fn denied_link(netdev: &Netdev, request: &Request) -> Option<String> {
-    let mut settings = request.settings.iter();
-    let (setting, value) = settings.find(|(setting, value)| !netdev.allows_link(setting, value))?;
+/// The first setting of a link request `settings` don't allow
+fn denied_link(settings: &Settings, request: &Request) -> Option<String> {
+    let mut asked = request.settings.iter();
+    let (setting, value) = asked.find(|(setting, value)| !settings.allows_link(setting, value))?;
     Some(format!("link {setting} {value}"))
 }
 
-/// What of an ethtool request of the kind `group` `netdev` doesn't allow
-fn denied_ethtool(netdev: &Netdev, group: Ethtool, request: &Request) -> Option<String> {
+/// What of an ethtool request of the kind `group` `settings` don't allow
+fn denied_ethtool(settings: &Settings, group: Ethtool, request: &Request) -> Option<String> {
     if group != Ethtool::Rings {
-        return (!netdev.allows(group)).then(|| group.name().to_owned());
+        return (!settings.allows(group)).then(|| group.name().to_owned());
     }
-    let mut settings = request.settings.iter();
-    let (setting, value) = settings.find(|(setting, value)| !netdev.ring(setting).allows(value))?;
+    let mut asked = request.settings.iter();
+    let (setting, value) = asked.find(|(setting, value)| !settings.ring(setting).allows(value))?;
     Some(format!("rings {setting} {value}"))
 }
 

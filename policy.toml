@@ -2,7 +2,7 @@
 # ephx writes this default to /etc/ephx.toml on its first run if there is none.
 
 # The format of this file, which ephx checks: a policy of another version is refused
-version = 1
+version = 2
 
 # Network devices nobody may change, in addition to the default route's and the ssh connection's
 protected_netdevs = []
@@ -11,11 +11,11 @@ protected_netdevs = []
 [groups.ephx]
 sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.core.wmem_max" = [4096, 268435456], "kernel.perf_event_paranoid" = [-1, 2] }
 capabilities = { perf = ["perfmon"] }
-# sysfs = ["/sys/class/net/ens1f0/queues/rx-*/rps_cpus"]
-# procfs = ["/proc/irq/*/smp_affinity_list"]
+# sysfs = { "/sys/class/net/ens1f0/queues/rx-*/rps_cpus" = true }
+# procfs = { "/proc/irq/*/smp_affinity_list" = true }
 
 # What may change of a network device, by name or pattern
-# [groups.ephx.netdev.ens1f0]
+# [groups.ephx.netdev.ens1f0.settings]
 # link = { mtu = [1280, 9000], txqlen = true, up = true, promisc = true, allmulti = true }
 # rings = { rx = [64, 8192], tx = [64, 8192] }
 # channels = true
@@ -24,7 +24,10 @@ capabilities = { perf = ["perfmon"] }
 # features = true
 # privflags = true
 # fec = true
+# or every setting, each rolled back, with any value:
+# [groups.ephx.netdev.ens1f1]
+# settings = true
 
 # Opt-in groups and users, for example to replace a driver, which effectively gives root
 # [groups.ephx-drivers]
-# modules = { load = ["ice"], unload = ["ice"], any = true }
+# modules = { load = { ice = true }, unload = { ice = true } }   # or load = { "*" = true } for any

@@ -5,7 +5,7 @@
 When the session's main process ends, ephx:
 
 1. sends `SIGTERM` to every process left in the session's cgroup, and `SIGKILL` after
-   `stop_timeout`, so nothing keeps running on the restored configuration, and kills the
+   `session.stop_timeout`, so nothing keeps running on the restored configuration, and kills the
    processes outside it that hold what the session's socket handed out
 2. checks that every key still holds what the session set last. A key someone changed
    outside ephx in the meantime is reported, shown as `outside` in the history and left
@@ -49,7 +49,7 @@ next `ephx` call stops what is left of the session, rolls it back, and records i
 ## Replacing a loaded module
 
 A session can swap a driver for a build of its own, `sudo rmmod ice && sudo insmod ./ice.ko`,
-if the policy lists the module in `modules.unload` and allows the build, by `modules.any`, its
+if the policy lists the module in `modules.unload` and allows the build, by `modules.load."*"`, its
 hash, or a file only root can replace in `modules.load`. Unloading it then journals what loading it again
 doesn't bring back, and the rollback, after unloading the session's build and loading the
 module again:

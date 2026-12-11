@@ -253,7 +253,7 @@ impl Shim {
         session: &mut Session,
         event: Event,
     ) -> io::Result<()> {
-        match session.count_event(self.config.log.max_session_events) {
+        match session.count_event(self.config.session.log.max_session_events) {
             true => self.state.log(lock, session, event),
             false => Ok(()),
         }
@@ -423,10 +423,10 @@ impl Shim {
         &self,
         dev: &str,
         name: &str,
-        allows: fn(&config::Netdev) -> bool,
+        allows: fn(&config::Settings) -> bool,
     ) -> Result<()> {
         match self.rules.netdev(dev) {
-            Some(netdev) if allows(netdev) => Ok(()),
+            Some(netdev) if allows(&netdev.settings) => Ok(()),
             Some(_) => refuse(format!(
                 "the policy's netdev rule for {dev} doesn't allow {name}"
             )),

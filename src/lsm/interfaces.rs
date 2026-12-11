@@ -68,21 +68,21 @@ pub(super) struct Allowed {
 impl Allowed {
     /// What the programs let change of `interface`: what its policy allows, within its limits
     fn of(interface: &Interface) -> Allowed {
-        let (netdev, limits) = (&interface.netdev, &interface.limits);
-        let link = &netdev.link;
+        let (settings, limits) = (&interface.netdev.settings, &interface.limits);
+        let link = &settings.link;
         let flags = [
             (link.up, DEVICE_UP),
             (link.up && limits.down, DEVICE_DOWN),
             (link.promisc, DEVICE_PROMISC),
             (link.allmulti, DEVICE_ALLMULTI),
-            (netdev.channels && limits.channels, DEVICE_CHANNELS),
-            (netdev.coalesce, DEVICE_COALESCE),
-            (netdev.pause, DEVICE_PAUSE),
-            (netdev.features && limits.features, DEVICE_FEATURES),
-            (netdev.privflags, DEVICE_PRIVFLAGS),
-            (netdev.fec && limits.fec, DEVICE_FEC),
-            (netdev.af_xdp, DEVICE_AF_XDP),
-            (netdev.xdp, DEVICE_XDP),
+            (settings.channels && limits.channels, DEVICE_CHANNELS),
+            (settings.coalesce, DEVICE_COALESCE),
+            (settings.pause, DEVICE_PAUSE),
+            (settings.features && limits.features, DEVICE_FEATURES),
+            (settings.privflags, DEVICE_PRIVFLAGS),
+            (settings.fec && limits.fec, DEVICE_FEC),
+            (interface.netdev.af_xdp, DEVICE_AF_XDP),
+            (interface.netdev.xdp, DEVICE_XDP),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -92,7 +92,7 @@ impl Allowed {
             None => NOTHING,
         };
         let rings = ["rx", "rx-mini", "rx-jumbo", "tx"];
-        let rings = rings.map(|ring| netdev.ring(ring).0.unwrap_or(NOTHING));
+        let rings = rings.map(|ring| settings.ring(ring).0.unwrap_or(NOTHING));
         Allowed {
             flags,
             mtu,
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn allows_what_the_policy_does_within_the_limits() {
         let netdev: config::Netdev = toml::from_str(
-            "link = { mtu = [1000, 9000], up = true }\nrings = { rx = [64, 4096] }\nchannels = true\nfeatures = true\nfec = true\naf_xdp = true",
+            "settings = { link = { mtu = [1000, 9000], up = true }, rings = { rx = [64, 4096] }, channels = true, features = true, fec = true }\naf_xdp = true",
         )
         .unwrap();
         let interface = Interface {

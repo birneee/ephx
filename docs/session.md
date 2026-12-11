@@ -18,7 +18,7 @@ change the listed interfaces, see [below](#interfaces). The same holds for any p
 | `sysctl` | Its writes to `/proc/sys`, each value checked on its own; reads show what you may read. |
 | `sudo` | Runs the command as you, with the capabilities the session gave you. Accepts `-E -H -n -S -P -A`, `-u root`, `--preserve-env`, and `-v`/`-k` alone. Refuses `-i -s -e -l` and other users. |
 | `modprobe` | Loads the modules the policy names, with their dependencies, and their parameters (`name=value`); `-r` unloads. Queries such as `-n`, `-c` and `--show-depends` show what you may read. |
-| `insmod FILE [PARAMS]` | For files the policy lists that root alone can replace, files whose hash it lists (loaded from a copy only root can replace), the files of the modules it names, and any file with `modules.any` |
+| `insmod FILE [PARAMS]` | For files the policy lists that root alone can replace, files whose hash it lists (loaded from a copy only root can replace), the files of the modules it names, and any file with `modules.load."*"` |
 | `rmmod MODULE…` | Without `-f`, only modules the session loaded or the policy's `modules.unload` lists. A module others use is refused as without ephx (`rmmod: ERROR: Module … is in use`); unload those first, or use `modprobe -r --remove-holders`. |
 | commands with capabilities | Commands the policy names, e.g. `perf` with `perfmon`, run as the user with those ambient capabilities |
 
@@ -34,7 +34,7 @@ the user, so they go through the policy and the journal:
 |---|---|
 | `open`, `openat` or `creat` of a file below `/proc/sys`, `/sys` or `/proc` for writing | a check that the policy allows writing the file; the program gets a file through which each `write` waits for ephx, which checks the value, journals it and writes it as root, like `sysctl -w` or `sudo tee` did. Its reads show the file as you may read it. An interrupt's `smp_affinity` and `smp_affinity_list` are journaled by the interrupt's name, so they are restored even if its driver gives it a new number. Below `/proc/self` and other processes' directories, writes go to the kernel. |
 | `finit_module(fd, params, flags)` | `insmod PATH PARAMS`, with the path of the opened file. A file modprobe loads for a module the policy names, or one it depends on, is loaded as `modprobe NAME PARAMS`. Forcing flags, memfds and deleted files fail with `EPERM`. |
-| `init_module(image, len, params)`, as kmod makes it for a module compressed in another format than the kernel's | `insmod - PARAMS` with the image; allowed only by its hash or `modules.any`, never by the name inside it |
+| `init_module(image, len, params)`, as kmod makes it for a module compressed in another format than the kernel's | `insmod - PARAMS` with the image; allowed only by its hash or `modules.load."*"`, never by the name inside it |
 | `delete_module(name, flags)` | `rmmod NAME`; forced (`O_TRUNC`) fails with `EPERM` |
 | `ioctl(fd, SIOCETHTOOL, …)` adding or deleting an ntuple rule, or setting RSS (`ETHTOOL_SRXCLSRLINS`, `_SRXCLSRLDEL`, `_SRSSH`, `_SRXFHINDIR`), as `ethtool -N/-U/-X` makes it | the rule or the RSS settings, checked against the device's `ntuple` or `rss` and journaled; a rule asked for at no location gets the first free one, which the program reads back. The other ethtool commands go to the kernel, see [Interfaces](#interfaces). |
 
@@ -121,7 +121,7 @@ capabilities work as above. They are a setuid copy of ephx, which run by its own
 
 A module from your store, like `insmod /nix/store/…-driver/driver.ko`, is loaded from where it
 is on the host, `DIR/nix/store/…`, as the history shows. As you can replace that file, this
-needs its hash in the policy's `modules.load`, or `modules.any`.
+needs its hash in the policy's `modules.load`, or `"*"` there.
 
 ## BPF hooks and AF_XDP sockets
 

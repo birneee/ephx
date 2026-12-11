@@ -308,6 +308,10 @@ pkgs.testers.runNixOSTest {
             };
           };
           users.bob.modules.any = true;
+          users.carol.sysctl."net.core.rmem_max" = [
+            4096
+            268435456
+          ];
         };
       };
       users.users.alice = {
@@ -322,6 +326,8 @@ pkgs.testers.runNixOSTest {
         isNormalUser = true;
         extraGroups = [ "ephx" ];
       };
+      # carol has rules only of a [users.carol] section, eve none
+      users.users.carol.isNormalUser = true;
       users.users.eve.isNormalUser = true;
       # a NIC with a driver that can be unloaded, configured by systemd-networkd whenever it
       # appears, with a VLAN on top, and with interrupts to pin to either cpu; and one with
@@ -434,8 +440,15 @@ pkgs.testers.runNixOSTest {
         assert "perf stat" in history and "exit 0" in history
         assert "stop      1 left" in history
 
-    with subtest("only members of the group run ephx"):
-        machine.fail(as_user("eve", "ephx -c true"))
+    with subtest("only users the policy has rules for run ephx, which everyone may execute"):
+        for args in ["-c true", "--help", "history -a", "bogus"]:
+            status, out = machine.execute(as_user("eve", f"ephx {args} 2>&1"))
+            assert status == 1 and out.strip() == "ephx: eve has no rules in /etc/ephx.toml", out
+        machine.succeed("! test -e /run/ephx/session.json && ! grep -rqsF '\"user\":\"eve\"' /var/log/ephx")
+        out = machine.succeed(as_user("carol", "ephx -c sh -c 'echo 8388608 > /proc/sys/net/core/rmem_max && cat /proc/sys/net/core/rmem_max'"))
+        assert out.split()[-1] == "8388608", out
+        assert sysctl("net.core.rmem_max") == rmem
+        assert "write(/proc/sys/net/core/rmem_max, 8388608)" in machine.succeed(as_user("carol", "ephx history -n 1"))
 
     with subtest("sudo and perf are ephx in the session only, by any path"):
         perf = machine.succeed("readlink -f $(command -v perf)").strip()
@@ -527,7 +540,7 @@ pkgs.testers.runNixOSTest {
         # /nix hidden in a mount namespace of its own, where only static programs run
         bare = "/opt/bare"
         machine.succeed(f"install -D -m 755 ${pkgs.pkgsStatic.busybox}/bin/busybox {bare}/busybox && ln -s busybox {bare}/sh")
-        machine.succeed(f"install -o root -g ephx -m 4750 ${package}/bin/ephx {bare}/ephx")
+        machine.succeed(f"install -o root -g root -m 4755 ${package}/bin/ephx {bare}/ephx")
         policy = 'version = 1\n[groups.ephx]\nsysctl = { "net.core.rmem_max" = [4096, 268435456] }\n'
         machine.succeed(f"printf %s {shlex.quote(policy)} > {bare}/ephx.toml")
         busybox = "/nix/store/" + "c" * 32 + "-busybox/bin/busybox"
@@ -1064,6 +1077,7 @@ pkgs.testers.runNixOSTest {
     with subtest("install.sh without a policy, ephx writes the default one, uninstall.sh removes ephx"):
         machine.succeed("rm /etc/ephx.toml")
         machine.succeed("${package}/share/ephx/install.sh ${package}/bin/ephx")
+        assert machine.succeed("stat -c '%U:%G %a' /usr/local/bin/ephx").strip() == "root:root 4755"
         out = machine.succeed(as_user("alice", "PATH=/usr/local/bin:$PATH ephx -c bash -c 'sudo sysctl -w net.core.rmem_max=67108864 && sudo perf stat -a -e cpu-clock true' 2>&1"))
         assert "wrote the default policy to /etc/ephx.toml" in out, out
         assert machine.succeed("stat -c '%U:%G %a' /etc/ephx.toml").strip() == "root:root 644"

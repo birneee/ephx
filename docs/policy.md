@@ -14,7 +14,7 @@ stop_timeout = "10s"
 protected_netdevs = ["eno1"]
 log = { max_size = "10M", keep = 5, max_session_events = 10000 }
 
-[groups.ephx]                  # everyone allowed to run ephx
+[groups.ephx]                  # the members of the group ephx
 sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.ipv4.tcp_rmem" = [4096, 268435456] }
 sysfs = ["/sys/class/net/ens1f*/queues/rx-*/rps_cpus"]
 procfs = ["/proc/irq/*/smp_affinity_list"]
@@ -63,9 +63,11 @@ sysctl = { "net.core.rmem_max" = false }
 
 ## Rules, per group and user
 
-Rules come from the user's groups in name order, then the user's own. Only members of the
-group `ephx` may run ephx, so `[groups.ephx]` applies to everyone (to the group the NixOS
-module's `group` names, if renamed). Lists are joined, and later entries override earlier
+Rules come from the user's groups in name order, then the user's own. Only users with a
+`[users.<name>]` section, or in a group with a `[groups.<name>]` section, even an empty one,
+and root may run ephx; ephx refuses everyone else first, with `ephx: USER has no rules in
+/etc/ephx.toml`. `[groups.ephx]` applies to the members of the group `ephx`, which
+install.sh and the NixOS module create. Lists are joined, and later entries override earlier
 ones with the same key, like a sysctl's name or a network device's pattern. Nothing is
 allowed unless a rule allows it.
 

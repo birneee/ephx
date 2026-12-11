@@ -7,7 +7,7 @@ version = 1
 # Network devices nobody may change, in addition to the default route's and the ssh connection's
 protected_netdevs = []
 
-# Everyone allowed to run ephx
+# The members of the group ephx; only users with a section here, their own or a group's, may run ephx
 [groups.ephx]
 sysctl = { "net.core.rmem_max" = [4096, 268435456], "net.core.wmem_max" = [4096, 268435456], "kernel.perf_event_paranoid" = [-1, 2] }
 capabilities = { perf = ["perfmon"] }

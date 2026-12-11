@@ -1,7 +1,8 @@
 #!/bin/sh
-# Installs ephx on a host without NixOS: the binary setuid root for the group ephx, and the
-# policy. Installing again updates both. Without a policy, ephx
-# writes its default policy to /etc/ephx.toml if there is none.
+# Installs ephx on a host without NixOS: the binary setuid root, which only users the policy
+# has rules for may use, the policy, and the group ephx the default policy names.
+# Installing again updates both. Without a policy, ephx writes its default policy to
+# /etc/ephx.toml if there is none.
 # Usage, as root: install.sh EPHX_BINARY [POLICY]
 set -e
 binary=${1:?usage: install.sh EPHX_BINARY [POLICY]}
@@ -16,6 +17,6 @@ grep -qw bpf /sys/kernel/security/lsm 2>/dev/null || {
 }
 
 groupadd -f ephx
-install -D -o root -g ephx -m 4750 "$binary" /usr/local/bin/ephx
+install -D -o root -g root -m 4755 "$binary" /usr/local/bin/ephx
 [ -z "$policy" ] || install -o root -g root -m 644 "$policy" /etc/ephx.toml
-echo "ephx is installed; let a user run it with: usermod -aG ephx USER"
+echo "ephx is installed; let a user run it with: usermod -aG ephx USER, or a [users.USER] section in the policy"

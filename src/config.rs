@@ -600,6 +600,16 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether the policy has a section for `caller` or one of its groups, which alone lets it
+    /// run ephx, as sudo's sudoers does
+    pub fn has_rules(&self, caller: &Caller) -> bool {
+        self.users.contains_key(&caller.user)
+            || caller
+                .groups
+                .iter()
+                .any(|group| self.groups.contains_key(group))
+    }
+
     /// The rules of `caller`: its groups in name order, then its own
     pub fn rules(&self, caller: &Caller) -> Rules {
         let mut rules = Rules::default();
@@ -772,6 +782,14 @@ mod tests {
                 .unwrap_err()
                 .contains("has no version")
         );
+    }
+
+    #[test]
+    fn allows_callers_by_their_sections() {
+        let config = parse(EXAMPLE).unwrap();
+        assert!(config.has_rules(&caller("alice", &["users", "ephx"])));
+        assert!(config.has_rules(&caller("carol", &[])));
+        assert!(!config.has_rules(&caller("eve", &["users"])));
     }
 
     #[test]

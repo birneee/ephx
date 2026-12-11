@@ -188,7 +188,7 @@ One crate with its own flake, a static (musl) build, and dependencies kept small
 - `src/shim/{sudo,write,module,netlink,caps}.rs`: one handler per tool
 - `src/netdev.rs`: which settings of an interface ephx journals, and what changing them loses
 - `src/sys/`: the system calls std lacks, by topic: bpf(2) (`bpf`), ids and capabilities (`ids`), mounts and namespaces (`mount`), sockets, netlink and interfaces (`net`), pidfds and other processes (`process`), signals (`signals`); file locks, descriptors, typed `prctl`/`ioctl`, waiting (`WaitSet`) and time in `mod.rs`
-- `nixos.nix`: `programs.ephx` with `security.wrappers.ephx` (setuid root, `group = "ephx"`, `u+rx,g+x`), `/etc/ephx.toml`, `/var/log/ephx`
+- `nixos.nix`: `programs.ephx` with `security.wrappers.ephx` (setuid root, executable by everyone, whom the policy alone allows; the group `ephx`), `/etc/ephx.toml`, `/var/log/ephx`
 - `install.sh`, `uninstall.sh`: for hosts without NixOS
 - `test.nix`: the NixOS VM test
 
@@ -202,7 +202,7 @@ Future work, recorded as todo comments where the code will change:
 - `cargo test`: the seccomp filter's verdicts and that it decides hot calls by their number, the BPF object's programs and maps, the decoding of their reports and the ring buffer's records, hooks and struct members in the running kernel's BTF, policy parsing and merging, value ranges, file patterns, sysctl names, rendering keys as commands, ethtool output parsing, LIFO rollback, the check for outside changes, the event limit, log rotation, results of sessions without an end, sudo parsing, which paths a program's writes are emulated for, the FUSE structs' sizes, default routes.
 - `nix build .#checks.x86_64-linux.vm`, on the default kernel, and `vm-lts-6_6` and `vm-latest` on Linux 6.6 LTS, where tokens are refused, and the newest; with a second VM, `client`, for nix-run-remote; users alice, bob (in `ephx`) and eve (not):
   - an unchanged script using `sudo -v`, `sudo sysctl -w`, `sysctl -w`, `| sudo tee /proc/sys/…`, `sudo sh -c 'echo … > /proc/sys/…'`, `sudo perf stat -a` and a background `sleep`: all values restored, the `sleep` gone, the history shows the commands
-  - eve can't run ephx
+  - eve, with no rules, is refused before anything runs; carol, in no group but with a `[users.carol]` section, starts a session
   - bob's `ephx` fails with 75 and names alice
   - root `kill -9` of the guardian: the next `ephx` restores, kills the leftovers, records `crashed`
   - a root `sysctl -w` during the session: `failed`, the key is kept

@@ -76,7 +76,7 @@ Then, as root:
 
 ```sh
 ./install.sh target/release/ephx    # binary and default policy
-usermod -aG ephx alice              # who may run it
+usermod -aG ephx alice              # the group of the default policy
 ```
 
 The default policy in `/etc/ephx.toml` lets the group `ephx` set socket buffer limits and
@@ -108,7 +108,7 @@ A policy says who may change what:
 version = 1
 protected_netdevs = ["eno1"]
 
-[groups.ephx]                  # everyone allowed to run ephx
+[groups.ephx]                  # the members of the group ephx
 sysctl = { "net.core.rmem_max" = [4096, 268435456] }
 capabilities = { perf = ["perfmon"] }
 

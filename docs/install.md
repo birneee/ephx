@@ -54,12 +54,17 @@ ssh -t host sudo ephx/share/ephx/install.sh ephx/bin/ephx ephx/policy.toml
 ssh -t host sudo usermod -aG ephx alice
 ```
 
-`install.sh EPHX_BINARY [POLICY]` creates the group `ephx` and installs:
+`install.sh EPHX_BINARY [POLICY]` creates the group `ephx`, which the default policy names, and
+installs:
 
 | Path | |
 |---|---|
-| `/usr/local/bin/ephx` | the binary, setuid root, executable only by the group |
+| `/usr/local/bin/ephx` | the binary, setuid root, executable by everyone |
 | `/etc/ephx.toml` | the policy, the default one unless you pass one |
+
+As with sudo, the policy alone decides who may use ephx: a user with a `[users.<name>]`
+section, or in a group with a `[groups.<name>]` section, and root. ephx refuses anyone else
+before anything else, with `ephx: USER has no rules in /etc/ephx.toml`.
 
 ephx creates `/run/ephx`, `/var/log/ephx` and its cgroup itself. Run `install.sh` again to
 update the binary; without a policy argument it keeps the installed one.
@@ -96,9 +101,9 @@ sudo ./uninstall.sh --purge
 }
 ```
 
-The module installs ephx as a setuid wrapper that only the group may execute,
-`/etc/ephx.toml` from `settings`, and `/var/log/ephx`. It writes no default policy: with
-empty `settings`, sessions may change nothing. `programs.ephx.group` renames the group,
-whose rules then go under `[groups.<name>]`. Removing the module removes the wrapper and the
+The module installs ephx as a setuid wrapper, which the policy alone lets users use, as
+above, `/etc/ephx.toml` from `settings`, the group `ephx`, and `/var/log/ephx`. It writes
+no default policy: with empty `settings`, nobody may use ephx. `programs.ephx.group` renames
+the group, whose rules then go under `[groups.<name>]`. Removing the module removes the wrapper and the
 policy; `/var/log/ephx` and the cgroup `/sys/fs/cgroup/ephx` stay until you
 delete them.

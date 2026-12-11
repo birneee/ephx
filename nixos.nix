@@ -31,7 +31,7 @@ in
     group = lib.mkOption {
       type = lib.types.str;
       default = "ephx";
-      description = "Only members of this group may run ephx";
+      description = "The group whose members the policy's [groups.<name>] gives rules, created by the module";
     };
     settings = lib.mkOption {
       inherit (format) type;
@@ -55,8 +55,8 @@ in
     security.wrappers.ephx = {
       setuid = true;
       owner = "root";
-      group = cfg.group;
-      permissions = "u+rx,g+x";
+      group = "root";
+      permissions = "u+rx,g+x,o+x";
       source = lib.getExe cfg.package;
     };
     environment.etc."ephx.toml".source = format.generate "ephx.toml" settings;

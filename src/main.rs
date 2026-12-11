@@ -1,4 +1,4 @@
-use std::{path::Path, process::ExitCode};
+use std::{io, path::Path, process::ExitCode};
 
 use ephx::{client, config, guardian, message, namespace, report, shim, sys};
 
@@ -33,6 +33,13 @@ fn main() -> ExitCode {
         message!("ephx: in the session, run ephx's commands outside it");
         return ExitCode::FAILURE;
     }
+    let config = match allowed_config() {
+        Ok(config) => config,
+        Err(e) => {
+            message!("ephx: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     match args.first().map(String::as_str) {
         // what the guardian runs for the system calls and requests of the session's programs
         Some("--shim") => match &args[1..] {
@@ -46,7 +53,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("status") => run(|config| report::status(config).map(|()| 0)),
+        Some("status") => exit(report::status(&config).map(|()| 0)),
         Some("history") => {
             let mut all = false;
             let mut verbose = false;
@@ -63,21 +70,18 @@ fn main() -> ExitCode {
                     arg => usage(&format!("unknown argument {arg}")),
                 }
             }
-            run(|config| report::history(config, all, verbose, count).map(|()| 0))
+            exit(report::history(&config, all, verbose, count).map(|()| 0))
         }
         Some("check") => exit(check()),
-        Some("-c") if args.len() > 1 => {
-            let command = args[1..].to_vec();
-            run(|config| guardian::run(config, command))
-        }
-        None => run(|config| guardian::run(config, vec!["bash".into()])),
+        Some("-c") if args.len() > 1 => exit(guardian::run(&config, args[1..].to_vec())),
+        None => exit(guardian::run(&config, vec!["bash".into()])),
         Some(arg) => usage(&format!("unknown argument {arg}")),
     }
 }
 
 /// Asks the running session for what it grants, as an experiment of the caller would, and
 /// returns how many of the requests were refused
-fn check() -> std::io::Result<i32> {
+fn check() -> io::Result<i32> {
     sys::Caller::current()?.drop_privileges(&[])?;
     sys::make_dumpable()?;
     client::unshare_user_namespace()?;
@@ -99,12 +103,20 @@ fn check() -> std::io::Result<i32> {
     Ok(failed)
 }
 
-fn run(f: impl FnOnce(&config::Config) -> std::io::Result<i32>) -> ExitCode {
-    exit(config::load().and_then(|config| f(&config)))
+/// The policy, if the caller is root or the policy has rules for it, which alone let it run
+/// ephx, as sudoers does
+fn allowed_config() -> io::Result<config::Config> {
+    let caller = sys::Caller::current()?;
+    let config = config::load()?;
+    if caller.uid != 0 && !config.has_rules(&caller) {
+        let error = format!("{} has no rules in {}", caller.user, config::CONFIG);
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, error));
+    }
+    Ok(config)
 }
 
 /// The exit code of `result`, an error shown
-fn exit(result: std::io::Result<i32>) -> ExitCode {
+fn exit(result: io::Result<i32>) -> ExitCode {
     match result {
         Ok(status) => code(status),
         Err(e) => {
